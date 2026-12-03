@@ -1,0 +1,147 @@
+"""Collect the writes, conflicts and report items of one migration without touching any file."""
+
+from dataclasses import dataclass
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+
+MARKER = "<!-- twins-managed -->"
+LEGACY_MARKER = "<!-- codex-claude-compat -->"
+RUNTIME = Path(__file__).resolve().parent.parent / "runtime"
+BRIDGE_PATHS = ("/twins/bridge.py", "/twins/reverse_bridge.py", "/claude-compat/")
+
+
+@dataclass(frozen=True)
+class Link:
+    target: Path
+
+
+def state_of(path):
+    """What is at `path` now: a link target, a file digest, or None."""
+    if path.is_symlink():
+        return ("link", os.readlink(path))
+    if path.is_file():
+        return ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+    return None
+
+
+def codex_home(home):
+    """Codex reads CODEX_HOME when it is set, else ~/.codex; Twins follows the same rule."""
+    return Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else home / ".codex"
+
+
+def is_bridge_command(command):
+    return any(part in command for part in BRIDGE_PATHS)
+
+
+def load_runtime_shared():
+    spec = importlib.util.spec_from_file_location("twins_runtime_shared", RUNTIME / "shared.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_json(path, default):
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text())
+    except ValueError as error:
+        raise ValueError(f"{path} is not valid JSON: {error}") from error
+
+
+class Plan:
+    def __init__(self, home, direction):
+        self.home = home
+        self.direction = direction
+        self.writes = {}
+        self.read_states = {}
+        self.in_place = set()
+        self.conflicts = []
+        self.not_migrated = []
+        self.requires_source = []
+        self.notes = []
+        self.infrastructure = set()
+
+    def current_text(self, path):
+        if path in self.writes:
+            return self.writes[path]
+        return path.read_text() if path.is_file() else None
+
+    def is_planned(self, path):
+        return path in self.writes
+
+    def write(self, path, content):
+        """Plan a text write unless the file already holds the text; never write through a link."""
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            self.conflict(path, "is a link or not a regular file; Twins does not write through it")
+            return False
+        if path.is_file() and path.read_text() == content:
+            self.writes.pop(path, None)
+            self.in_place.add(path)
+            return True
+        self.planned(path, content)
+        return True
+
+    def planned(self, path, content):
+        """Record the write and, once, the state the plan saw, so apply can refuse a changed file."""
+        self.read_states.setdefault(path, state_of(path))
+        self.writes[path] = content
+
+    def write_json(self, path, data):
+        if path.is_file() and read_json(path, None) == data:
+            self.in_place.add(path)
+            return True
+        return self.write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+    def link(self, path, target):
+        if path.is_symlink() and os.readlink(path) == str(target):
+            self.in_place.add(path)
+            return
+        if path.is_symlink() or path.exists():
+            self.conflict(path, f"exists; kept instead of linking to {target}")
+            return
+        self.planned(path, Link(target))
+
+    def conflict(self, path, reason):
+        self.conflicts.append((str(path), reason))
+
+    def skip(self, item, reason):
+        self.not_migrated.append((str(item), reason))
+
+    def needs_source(self, item, reason):
+        self.requires_source.append((str(item), reason))
+
+    def note(self, text):
+        self.notes.append(text)
+
+    def has_nothing_applicable(self):
+        """True when every migrated item was a conflict; Twins' own runtime files do not count."""
+        applied = (set(self.writes) | self.in_place) - self.infrastructure
+        return bool(self.conflicts) and not applied
+
+    def summary(self):
+        return {
+            "direction": self.direction,
+            "writes": [
+                {"path": str(path), "action": self.action(path, content), **self.link_target(content)}
+                for path, content in self.writes.items()
+            ],
+            "in_place": len(self.in_place),
+            "conflicts": [list(item) for item in self.conflicts],
+            "not_migrated": [list(item) for item in self.not_migrated],
+            "requires_source": [list(item) for item in self.requires_source],
+            "notes": list(self.notes),
+        }
+
+    @staticmethod
+    def action(path, content):
+        if isinstance(content, Link):
+            return "link"
+        return "update" if path.exists() else "create"
+
+    @staticmethod
+    def link_target(content):
+        return {"target": str(content.target)} if isinstance(content, Link) else {}

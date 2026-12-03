@@ -1,0 +1,164 @@
+"""Direction 1: Codex reads the live Claude Code setup."""
+
+import tomllib
+
+from twins import mcp
+from twins.hooks import with_bridge
+from twins.plan import MARKER, RUNTIME, Plan, codex_home, load_runtime_shared, read_json
+from twins.skills import codex_adapter, command_adapter, is_adapter, plan_adapter, plan_exclude
+
+RUNTIME_FILES = ("bridge.py", "shared.py", "workflow.mjs", "INSTRUCTIONS.md")
+
+
+def plan_claude_to_codex(home, project=None):
+    plan = Plan(home, "claude-to-codex")
+    claude, codex = home / ".claude", codex_home(home)
+    settings = read_json(claude / "settings.json", {})
+    plan_instructions(plan, claude / "CLAUDE.md", codex / "AGENTS.md")
+    for name in RUNTIME_FILES:
+        plan.write(codex / "twins" / name, (RUNTIME / name).read_text())
+        plan.infrastructure.add(codex / "twins" / name)
+    plan.needs_source("workflow.mjs", "runs Claude workflows through the `claude` CLI; needs Claude Code installed")
+    plan_config(plan, home, codex / "config.toml")
+    plan_skills(plan, home, settings, project)
+    plan_hooks(plan, codex / "hooks.json", codex / "twins/bridge.py")
+    report_permissions(plan, claude, project)
+    plan.needs_source("all adapters and links", "read the Claude files live; keep them in place")
+    return plan
+
+
+def plan_instructions(plan, source, target):
+    if not source.is_file():
+        plan.note(f"No {source}; global instructions not linked.")
+        return
+    if source.resolve() == target.resolve():
+        plan.note(f"{source} already reads {target}; no link back.")
+        return
+    if target.is_file() and not target.is_symlink() and target.read_bytes() == source.read_bytes():
+        plan.in_place.add(target)
+        plan.note(f"{target} is an identical copy of {source}; kept as is.")
+        return
+    plan.link(target, source)
+
+
+def plan_config(plan, home, path):
+    original = text = plan.current_text(path) or ""
+    try:
+        config = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{path} is not valid TOML: {error}") from error
+    fallback = config.get("project_doc_fallback_filenames")
+    if fallback is None:
+        text = f"# {MARKER}\nproject_doc_fallback_filenames = [\"CLAUDE.md\"]\n\n" + text
+    elif "CLAUDE.md" not in fallback:
+        plan.conflict(path, "project_doc_fallback_filenames is set; add \"CLAUDE.md\" by hand")
+    text = plan_servers(plan, home, config, text)
+    tomllib.loads(text)
+    if text != original:
+        plan.write(path, text)
+    elif MARKER in text or mcp.TAG in text:
+        plan.in_place.add(path)
+
+
+def plan_servers(plan, home, config, text):
+    source = read_json(home / ".claude.json", {})
+    servers = source.get("mcpServers", {})
+    existing = config.get("mcp_servers", {})
+    managed = mcp.managed_names(text)
+    for name in managed:
+        text = mcp.without_managed(text, name)
+    for name, server in servers.items():
+        entry, unknown = mcp.claude_to_codex(server)
+        for key in unknown:
+            plan.skip(f"MCP server {name}: {key}", "no Codex equivalent")
+        if entry is None:
+            continue
+        if name in existing and name not in managed:
+            native = mcp.without_empty_env({k: v for k, v in existing[name].items() if k in mcp.COMMON})
+            if native == entry:
+                plan.in_place.add(f"mcp:{name}")
+            else:
+                plan.conflict(f"MCP server {name}", "Codex already has a different server with this name; kept")
+            continue
+        try:
+            table = mcp.toml_table(name, entry)
+        except ValueError as error:
+            plan.skip(f"MCP server {name}", str(error))
+            continue
+        text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + table
+    for location, values in source.get("projects", {}).items():
+        if values.get("mcpServers"):
+            plan.skip(f"MCP servers of project {location}", "project-scoped servers are not migrated")
+    return text
+
+
+def plan_skills(plan, home, settings, project):
+    claude, target = home / ".claude", home / ".agents/skills"
+    for source in sorted((claude / "skills").glob("*/SKILL.md")):
+        if is_adapter(source):
+            plan.note(f"{source.parent.name}: Twins adapter of a Codex skill; not linked back.")
+            continue
+        plan_adapter(plan, target / source.parent.name / "SKILL.md", source, codex_adapter)
+    shared = load_runtime_shared()
+    for identifier, enabled in settings.get("enabledPlugins", {}).items():
+        if not enabled:
+            continue
+        try:
+            root = shared.plugin_root(home, identifier)
+        except (FileNotFoundError, KeyError, ValueError):
+            plan.skip(f"plugin {identifier}", "enabled but not installed")
+            continue
+        prefix = identifier.split("@", 1)[0] + "-"
+        for source in sorted((root / "skills").glob("*/SKILL.md")):
+            plan_adapter(plan, target / (prefix + source.parent.name) / "SKILL.md", source, codex_adapter)
+        report_files(plan, root / "commands", "plugin command")
+    for command in sorted((claude / "commands").glob("*.md")):
+        plan_adapter(plan, target / command.stem / "SKILL.md", command, command_adapter)
+    nested = [path for path in (claude / "commands").rglob("*.md") if path.parent != claude / "commands"]
+    for path in sorted(nested):
+        plan.skip(path, "nested command not migrated")
+    report_files(plan, claude / "agents", "Claude agent")
+    if project is None:
+        return
+    report_files(plan, project / ".claude/commands", "project command")
+    made = []
+    for source in sorted((project / ".claude/skills").glob("*/SKILL.md")):
+        destination = project / ".agents/skills" / source.parent.name / "SKILL.md"
+        if is_adapter(source):
+            continue
+        if plan_adapter(plan, destination, source, codex_adapter):
+            made.append(destination)
+    plan_exclude(plan, project, made)
+
+
+def report_files(plan, folder, kind):
+    for path in sorted(folder.rglob("*.md")):
+        plan.skip(path, f"{kind} not migrated")
+
+
+def plan_hooks(plan, path, script):
+    hooks = read_json(path, {"hooks": {}})
+    legacy = [
+        handler.get("command", "")
+        for groups in hooks.get("hooks", {}).values()
+        for group in groups
+        for handler in group.get("hooks", [])
+        if "/claude-compat/" in handler.get("command", "")
+    ]
+    if legacy:
+        plan.note(f"{path} also runs an older claude-compat bridge ({len(legacy)} handlers); remove it by hand.")
+    plan.write_json(path, with_bridge(hooks, script, context_limits=True))
+    plan.infrastructure.add(path)
+    plan.note("Codex may ask you to review the new hooks; Twins does not change hook trust.")
+
+
+def report_permissions(plan, claude, project):
+    files = [claude / "settings.json"]
+    if project is not None:
+        files += [project / ".claude/settings.json", project / ".claude/settings.local.json"]
+    for path in files:
+        permissions = read_json(path, {}).get("permissions", {})
+        for key, value in permissions.items():
+            rules = value if isinstance(value, list) else [value]
+            for rule in rules:
+                plan.skip(f"{path} permissions.{key}: {rule}", "not migrated")

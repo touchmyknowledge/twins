@@ -1,0 +1,101 @@
+<p align="center"><img src="assets/twins-logo.png" alt="Twins" width="160"></p>
+
+# Twins
+
+Twins lets Claude Code and Codex share one setup: instructions, skills, hooks and
+MCP servers. It works in both directions. It links to your files instead of copying
+them, so an edit in one tool is visible in the other at once.
+
+## Requirements
+
+- Python 3.11 or newer (standard library only).
+- Node.js, only for running Claude `Workflow` scripts from Codex.
+- Claude Code, only for the same `Workflow` runner.
+
+## Usage
+
+```sh
+bin/twins migrate claude-to-codex              # preview: shows the plan, changes nothing
+bin/twins migrate claude-to-codex --apply      # write, with a backup
+bin/twins migrate codex-to-claude --apply      # the other direction
+bin/twins migrate claude-to-codex --apply --project ~/code/my-repo
+bin/twins rollback                             # undo the latest apply
+bin/twins rollback --backup ~/.twins/backups/<folder>
+```
+
+Add `--json` for a machine-readable report, and `--home <dir>` to work on another
+home folder (the tests use this).
+When `CODEX_HOME` is set, Twins uses it as the Codex folder, as Codex does.
+
+## What each direction does
+
+| Item | Claude to Codex | Codex to Claude |
+|---|---|---|
+| Global instructions | `~/.codex/AGENTS.md` links to `~/.claude/CLAUDE.md` | `~/.claude/CLAUDE.md` links to `~/.codex/AGENTS.md` |
+| Project instructions | Codex reads `CLAUDE.md` through `project_doc_fallback_filenames` | `--project`: a `CLAUDE.md` with `@AGENTS.md` where only `AGENTS.md` exists |
+| Skills | an adapter in `~/.agents/skills` (and the project's `.agents/skills`) points at each Claude skill, plugin skill and command | an adapter in `~/.claude/skills` (and the project's `.claude/skills`) points at each skill in `~/.agents/skills` |
+| Hooks | one bridge handler per event in `~/.codex/hooks.json`; it runs your Claude hooks at each Codex event | one bridge handler per event in `~/.claude/settings.json`; it runs your Codex hooks at each Claude event |
+| MCP servers | written as `[mcp_servers.*]` tables in `~/.codex/config.toml` | written into `mcpServers` of `~/.claude.json` |
+
+An adapter is a short `SKILL.md` with the same name and description as the source.
+Its body tells the agent to read the source file. The source must stay where it is.
+A skill added later gets an adapter on the next `--apply`.
+
+## Guarantees
+
+- A preview changes no file.
+- `--apply` backs up every file it touches to `~/.twins/backups/<time>-<direction>/`
+  before it writes, then reads every file back. A planning error stops the run before
+  the first write.
+- A second `--apply` with no source change writes nothing.
+- Content that already exists in the target is kept and reported as a conflict:
+  a real `AGENTS.md` or `CLAUDE.md`, a native skill with the same name, a different
+  MCP server with the same name. The exit code is 1 only when every item was a conflict.
+- Running both directions creates no loop: a bridge never calls a bridge, and an
+  adapter never points at an adapter.
+- `rollback` restores a file only if it still holds exactly what Twins wrote.
+  A file you changed after the apply is kept and listed, and the exit code is 1.
+  The backup is still marked done, so the next `twins rollback` goes to the older apply;
+  `twins rollback --backup <dir>` reaches this one again.
+- `--apply` stops, and writes nothing more, when a file changed after the preview step read it.
+  The error names the backup folder to roll back.
+
+## Not migrated
+
+Twins never creates or changes permissions, sandbox, approval or trust settings.
+The report lists these items of the source as `not migrated`:
+
+- Claude: every `permissions` rule (`allow`, `deny`, `ask`, and the other keys) in user and project settings.
+- Codex: `approval_policy`, `sandbox_mode`, `sandbox_workspace_write`, `default_permissions`,
+  `[permissions.*]`, project `trust_level`, command rules in `~/.codex/rules`, and
+  per-tool `approval_mode` of MCP servers.
+- MCP keys with no equivalent (for example HTTP `headers`, `startup_timeout_sec`), and
+  project-scoped Claude MCP servers.
+- Codex-managed skills under `~/.codex/skills`, and MCP servers disabled in Codex (`enabled = false`).
+- Claude agents (`~/.claude/agents`), plugin commands, project commands (`.claude/commands`),
+  and nested commands (`~/.claude/commands/<folder>/<name>.md`). The report lists each file.
+- Claude hook events other than the nine bridged ones (SessionStart, PreToolUse, PostToolUse,
+  UserPromptSubmit, SessionEnd, Stop, SubagentStart, SubagentStop, PreCompact), for example
+  `Notification`. Hooks on those events do not run in Codex.
+- `@path` imports inside `CLAUDE.md`. Codex reads them as plain text and does not load the file.
+
+Other limits:
+
+- Codex may ask you to review the new hooks. Twins does not change hook trust.
+- Project hooks of the other tool run only in projects that Codex trusts.
+- A Codex hook that rewrites a command (`updatedInput`) is not applied in Claude.
+- Claude Code rewrites `~/.claude.json` often, so a rollback may keep that file and
+  list it. Remove the migrated `mcpServers` entries by hand in that case.
+- The Claude-to-Codex bridge keeps per-session rule-read state in `~/.twins/state/`.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests
+scripts/check-sensitive.sh   # run before every push
+```
+
+`check-sensitive.sh` scans the working tree, every commit and every commit message.
+It checks built-in classes (user paths, emails, tokens, private keys, local proxy URLs),
+your home folder, login and git identity, and your own words from
+`~/.config/twins/sensitive-patterns.txt` (one extended regex per line, outside the repository).

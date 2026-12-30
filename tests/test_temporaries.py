@@ -97,6 +97,16 @@ class ModeTests(HomeTestCase):
         self.assertEqual(json.loads(state.read_text())["mcpServers"]["search"]["env"], {"MODE": "fast"})
         self.assertEqual(mode_of(state), 0o600)
 
+    def test_a_backup_folder_is_open_to_its_owner_only(self):
+        # Arrange
+        build_claude(self.home)
+
+        # Act
+        _, report = self.twins("migrate", "claude-to-codex", "--apply")
+
+        # Assert
+        self.assertEqual(mode_of(Path(report["backup"])), 0o700)
+
     def test_an_existing_config_keeps_its_mode(self):
         # Arrange
         build_claude(self.home)

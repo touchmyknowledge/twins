@@ -78,7 +78,7 @@ def apply(plan, home):
     """Write every planned path; the manifest names each backup before its file changes."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     directory = home / BACKUPS / f"{stamp}-{plan.direction}"
-    directory.mkdir(parents=True, exist_ok=False)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         write_all(plan, directory, stamp)
     except ApplyError:

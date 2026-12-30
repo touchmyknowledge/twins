@@ -47,6 +47,10 @@ A skill added later gets an adapter on the next `--apply`.
 - `--apply` backs up every file it touches to `~/.twins/backups/<time>-<direction>/`
   before it writes, then reads every file back. A planning error stops the run before
   the first write.
+- A new `~/.codex/config.toml` or `~/.claude.json` is readable by its owner only (0600),
+  because MCP `env` values can hold secrets. A file that already exists keeps its mode.
+- Temporary files get a random name. Twins never removes a file that it did not create.
+  A killed run can leave a `*.twins-tmp` file behind; delete it by hand.
 - A second `--apply` with no source change writes nothing.
 - Content that already exists in the target is kept and reported as a conflict:
   a real `AGENTS.md` or `CLAUDE.md`, a native skill with the same name, a different

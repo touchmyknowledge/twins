@@ -5,12 +5,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 
 from twins.plan import Link, state_of
 
 BACKUPS = Path(".twins/backups")
 DONE = "rolled-back.json"
+PRIVATE = 0o600
+ORDINARY = 0o666
 
 
 class ApplyError(RuntimeError):
@@ -23,12 +26,23 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def temporary_for(path):
-    """A fresh temporary beside `path`; a leftover from a crashed run is ours and is removed."""
-    temporary = path.with_name(path.name + ".twins-tmp")
-    if temporary.is_symlink() or temporary.exists():
-        temporary.unlink()
-    return temporary
+def swap_in(path, create):
+    """Let `create` make a new file beside `path`, then move it over; a file already there is never touched."""
+    temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.twins-tmp")
+    try:
+        create(temporary)
+        os.replace(temporary, path)
+    except FileExistsError:
+        raise
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def write_new(path, data, mode):
+    """Create `path` with `mode` less the umask; fail when anything is already there."""
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as file:
+        file.write(data)
 
 
 def missing_parents(path):
@@ -40,15 +54,24 @@ def missing_parents(path):
     return list(reversed(missing))
 
 
-def replace_with(path, content, original):
-    temporary = temporary_for(path)
-    if isinstance(content, Link):
-        temporary.symlink_to(content.target)
-    else:
-        temporary.write_bytes(content.encode())
+def replace_with(path, content, original, private):
+    def create(temporary):
+        if isinstance(content, Link):
+            temporary.symlink_to(content.target)
+            return
+        write_new(temporary, content.encode(), PRIVATE if private or original is not None else ORDINARY)
         if original is not None:
             shutil.copymode(original, temporary)
-    os.replace(temporary, path)
+
+    swap_in(path, create)
+
+
+def restore(path, backup):
+    def create(temporary):
+        write_new(temporary, b"", PRIVATE)
+        shutil.copy2(backup, temporary)
+
+    swap_in(path, create)
 
 
 def apply(plan, home):
@@ -84,7 +107,7 @@ def write_all(plan, directory, stamp):
         manifest["entries"].append(entry)
         store.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         path.parent.mkdir(parents=True, exist_ok=True)
-        replace_with(path, content, None if entry["created"] else path)
+        replace_with(path, content, None if entry["created"] else path, path in plan.private)
         if state_of(path) != written_state(entry):
             raise ApplyError(f"Read-back check failed for {path}", directory)
 
@@ -130,9 +153,7 @@ def rollback(home, backup=None):
             path.unlink()
             result["removed"].append(str(path))
             continue
-        temporary = temporary_for(path)
-        shutil.copy2(entry["backup"], temporary)
-        os.replace(temporary, path)
+        restore(path, entry["backup"])
         if state_of(path) != original_state(entry):
             raise RuntimeError(f"Read-back check failed while restoring {path}")
         result["restored"].append(str(path))

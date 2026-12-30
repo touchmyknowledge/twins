@@ -64,6 +64,7 @@ class Plan:
         self.requires_source = []
         self.notes = []
         self.infrastructure = set()
+        self.private = set()
 
     def current_text(self, path):
         if path in self.writes:

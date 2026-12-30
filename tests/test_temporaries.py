@@ -9,11 +9,11 @@ from helpers import HomeTestCase, build_claude, build_codex, write
 FIXED = "0123456789abcdef"
 
 
-def mode_of(path):
+def get_mode(path):
     return path.stat().st_mode & 0o777
 
 
-def temporaries(home):
+def find_temporaries(home):
     return sorted(str(path.relative_to(home)) for path in home.rglob("*twins-tmp*"))
 
 
@@ -38,7 +38,11 @@ class ForeignNeighbourTests(HomeTestCase):
         self.assertEqual((applied, rolled_back), (0, 0), self.last_stderr)
         self.assertEqual(after_apply, ("written by the user", "somewhere-else"))
         self.assertEqual((file.read_text(), os.readlink(link)), after_apply)
-        self.assertEqual(temporaries(self.home), [".codex/AGENTS.md.twins-tmp", ".codex/config.toml.twins-tmp"])
+        expected = [
+            ".codex/AGENTS.md.twins-tmp",
+            ".codex/config.toml.twins-tmp",
+        ]
+        self.assertEqual(find_temporaries(self.home), expected)
 
     def test_a_taken_temporary_name_stops_apply_and_keeps_its_owner(self):
         # Arrange
@@ -54,15 +58,28 @@ class ForeignNeighbourTests(HomeTestCase):
         self.assertEqual(taken.read_text(), "of another run")
         self.assertEqual(self.config.read_text(), 'model = "example-model"\n')
 
-    def test_a_failed_replacement_leaves_no_temporary(self):
-        # Act
-        with mock.patch("twins.backup.os.replace", side_effect=OSError("disk trouble")):
-            code, _ = self.twins("migrate", "claude-to-codex", "--apply")
+    def test_a_failed_replacement_of_a_link_or_a_file_leaves_no_temporary(self):
+        # Arrange
+        replace = os.replace
+        failing = (
+            "AGENTS.md",
+            "config.toml",
+        )
+        for name in failing:
+            def fail_on_name(source, target, name=name):
+                if Path(target).name == name:
+                    raise OSError(f"disk trouble at {name}")
+                replace(source, target)
 
-        # Assert
-        self.assertEqual(code, 1)
-        self.assertIn("disk trouble", self.last_stderr)
-        self.assertEqual(temporaries(self.home), [])
+            with self.subTest(name):
+                # Act
+                with mock.patch("twins.backup.os.replace", fail_on_name):
+                    code, _ = self.twins("migrate", "claude-to-codex", "--apply")
+
+                # Assert
+                self.assertEqual(code, 1)
+                self.assertIn(f"disk trouble at {name}", self.last_stderr)
+                self.assertEqual(find_temporaries(self.home), [])
 
 
 class ModeTests(HomeTestCase):
@@ -81,8 +98,8 @@ class ModeTests(HomeTestCase):
         self.assertEqual(code, 0, self.last_stderr)
         config = self.home / ".codex/config.toml"
         self.assertIn("TOKEN_NAME", config.read_text())
-        self.assertEqual(mode_of(config), 0o600)
-        self.assertEqual(mode_of(self.home / ".codex/hooks.json"), 0o644)
+        self.assertEqual(get_mode(config), 0o600)
+        self.assertEqual(get_mode(self.home / ".codex/hooks.json"), 0o644)
 
     def test_a_new_claude_state_file_is_readable_by_its_owner_only(self):
         # Arrange
@@ -94,8 +111,8 @@ class ModeTests(HomeTestCase):
         # Assert
         self.assertEqual(code, 0, self.last_stderr)
         state = self.home / ".claude.json"
-        self.assertEqual(json.loads(state.read_text())["mcpServers"]["search"]["env"], {"MODE": "fast"})
-        self.assertEqual(mode_of(state), 0o600)
+        self.assertEqual(json.loads(state.read_text())["mcpServers"]["search"]["env"]["MODE"], "fast")
+        self.assertEqual(get_mode(state), 0o600)
 
     def test_a_backup_folder_is_open_to_its_owner_only(self):
         # Arrange
@@ -105,7 +122,7 @@ class ModeTests(HomeTestCase):
         _, report = self.twins("migrate", "claude-to-codex", "--apply")
 
         # Assert
-        self.assertEqual(mode_of(Path(report["backup"])), 0o700)
+        self.assertEqual(get_mode(Path(report["backup"])), 0o700)
 
     def test_an_existing_config_keeps_its_mode(self):
         # Arrange
@@ -118,30 +135,52 @@ class ModeTests(HomeTestCase):
 
         # Assert
         self.assertIn("TOKEN_NAME", config.read_text())
-        self.assertEqual(mode_of(config), 0o640)
+        self.assertEqual(get_mode(config), 0o640)
 
-    def test_the_content_of_a_private_file_is_never_open_before_its_mode_is_set(self):
+    def test_the_content_of_a_closed_file_is_never_open_before_its_mode_is_set(self):
         # Arrange
         build_claude(self.home)
         config = write(self.home / ".codex/config.toml", 'model = "example-model"\n')
+        hooks = write(self.home / ".codex/hooks.json", "{}\n")
         os.chmod(config, 0o600)
-        seen = []
-        copymode, copyfile = shutil.copymode, shutil.copyfile
+        os.chmod(hooks, 0o600)
+        seen = set()
+        copymode, copystat = shutil.copymode, shutil.copystat
 
         def watched_copymode(source, target, **options):
-            seen.append(("apply", mode_of(Path(target))))
+            seen.add(("apply", Path(source).name, get_mode(Path(target))))
             return copymode(source, target, **options)
 
-        def watched_copyfile(source, target, **options):
-            result = copyfile(source, target, **options)
+        def watched_copystat(source, target, **options):
             if str(target).endswith(".twins-tmp"):
-                seen.append(("rollback", mode_of(Path(target))))
-            return result
+                seen.add(("rollback", Path(target).name.split(".")[0], get_mode(Path(target))))
+            return copystat(source, target, **options)
 
         # Act
-        with mock.patch("shutil.copymode", watched_copymode), mock.patch("shutil.copyfile", watched_copyfile):
+        with mock.patch("shutil.copymode", watched_copymode), mock.patch("shutil.copystat", watched_copystat):
             self.twins("migrate", "claude-to-codex", "--apply")
             self.twins("rollback")
 
         # Assert
-        self.assertEqual(set(seen), {("apply", 0o600), ("rollback", 0o600)})
+        expected = {
+            ("apply", "config.toml", 0o600),
+            ("apply", "hooks.json", 0o600),
+            ("rollback", "config", 0o600),
+            ("rollback", "hooks", 0o600),
+        }
+        self.assertEqual(seen, expected)
+
+    def test_rollback_works_when_the_umask_takes_the_write_bit_of_the_owner(self):
+        # Arrange
+        build_claude(self.home)
+        config = write(self.home / ".codex/config.toml", 'model = "example-model"\n')
+        self.twins("migrate", "claude-to-codex", "--apply")
+        os.umask(0o277)
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertEqual(config.read_text(), 'model = "example-model"\n')
+        self.assertEqual(get_mode(config), 0o644)

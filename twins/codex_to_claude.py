@@ -113,7 +113,7 @@ def plan_servers(plan, home, config, config_path):
         servers[name] = entry
     if servers != data.get("mcpServers", {}):
         plan.write_json(path, dict(data, mcpServers=servers))
-        plan.private.add(path)
+        plan.mark_private(path)
         plan.note("Claude Code rewrites ~/.claude.json often; a rollback may keep it and report it.")
 
 

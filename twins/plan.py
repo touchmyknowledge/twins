@@ -71,6 +71,13 @@ class Plan:
             return self.writes[path]
         return path.read_text() if path.is_file() else None
 
+    def mark_private(self, path):
+        """The file can hold secrets: create it closed, and say so when an existing one is open to others."""
+        self.private.add(path)
+        if path.is_file() and path.stat().st_mode & 0o077:
+            self.note(f"{path} can hold MCP secrets and other users can access it; Twins keeps its mode. "
+                      f"To close it: chmod 600 {path}")
+
     def is_planned(self, path):
         return path in self.writes
 

@@ -239,3 +239,51 @@ class ClaudeToCodexTests(HomeTestCase):
                 ]
                 self.assertIn(expected, report["not_migrated"])
                 self.assertNotIn(secret, json.dumps(report) + self.last_stderr)
+
+    def migrate_servers(self, **servers):
+        (self.home / ".claude.json").write_text(json.dumps(dict(mcpServers=servers)))
+        _, report = self.twins("migrate", "claude-to-codex", "--apply")
+        config = self.home / ".codex/config.toml"
+        return tomllib.loads(config.read_text())["mcp_servers"], report
+
+    def test_a_server_that_can_no_longer_be_converted_keeps_its_earlier_entry(self):
+        # Arrange
+        good = dict(command="demo", env=dict(PORT="1"))
+        cases = {
+            "unsupported value": dict(command="demo", env=dict(PORT=1)),
+            "unsupported type": dict(type="ws", url="wss://x.invalid"),
+        }
+        for label, broken in cases.items():
+            with self.subTest(label):
+                self.migrate_servers(demo=good, other=dict(command="old"))
+
+                # Act
+                servers, report = self.migrate_servers(demo=broken, other=dict(command="new"))
+                _, again = self.migrate_servers(demo=broken, other=dict(command="new"))
+                repaired, clean = self.migrate_servers(demo=dict(command="fixed"), other=dict(command="new"))
+
+                # Assert
+                self.assertEqual(servers, dict(demo=good, other=dict(command="new")))
+                self.assertTrue(any("MCP server demo" in note and "kept" in note for note in report["notes"]))
+                self.assertIn("MCP server demo", " ".join(item for item, _ in report["not_migrated"]))
+                self.assertEqual(again["writes"], [])
+                self.assertEqual(repaired["demo"], dict(command="fixed"))
+                self.assertFalse(any("MCP server demo" in note for note in clean["notes"]))
+
+    def test_an_unconvertible_server_without_an_earlier_entry_gets_no_note(self):
+        # Act
+        servers, report = self.migrate_servers(demo=dict(command="demo", env=dict(PORT=1)), other=dict(command="a"))
+
+        # Assert
+        self.assertEqual(list(servers), ["other"])
+        self.assertFalse(any("MCP server demo" in note for note in report["notes"]))
+
+    def test_a_server_removed_from_claude_loses_its_entry(self):
+        # Arrange
+        self.migrate_servers(demo=dict(command="demo"), other=dict(command="a"))
+
+        # Act
+        servers, _ = self.migrate_servers(other=dict(command="a"))
+
+        # Assert
+        self.assertEqual(list(servers), ["other"])

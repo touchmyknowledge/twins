@@ -66,13 +66,13 @@ def plan_servers(plan, home, config, text):
     servers = source.get("mcpServers", {})
     existing = config.get("mcp_servers", {})
     managed = mcp.managed_names(text)
-    for name in managed:
-        text = mcp.without_managed(text, name)
+    tables, unconvertible = [], set()
     for name, server in servers.items():
         entry, unknown = mcp.claude_to_codex(server)
         for key in unknown:
             plan.skip(f"MCP server {name}: {key}", "no Codex equivalent")
         if entry is None:
+            unconvertible.add(name)
             continue
         if name in existing and name not in managed:
             native = mcp.without_empty_env({k: v for k, v in existing[name].items() if k in mcp.COMMON})
@@ -82,10 +82,16 @@ def plan_servers(plan, home, config, text):
                 plan.conflict(f"MCP server {name}", "Codex already has a different server with this name; kept")
             continue
         try:
-            table = mcp.toml_table(name, entry)
+            tables.append(mcp.toml_table(name, entry))
         except ValueError as error:
+            unconvertible.add(name)
             plan.skip(f"MCP server {name}", str(error))
+    for name in managed:
+        if name in unconvertible:
+            plan.note(f"MCP server {name}: the entry of an earlier run is kept; it can be out of date.")
             continue
+        text = mcp.without_managed(text, name)
+    for table in tables:
         text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + table
     for location, values in source.get("projects", {}).items():
         if values.get("mcpServers"):

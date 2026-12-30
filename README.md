@@ -53,9 +53,11 @@ A skill added later gets an adapter on the next `--apply`.
 - Each new backup folder is open to its owner only (0700).
 - An MCP server that Twins migrated before and can no longer convert keeps its earlier entry
   in `~/.codex/config.toml`, with a note in the report. A server removed from Claude is removed there too.
-  When `~/.claude.json` is missing, every entry is kept.
-- Tables and comments that you add to `~/.codex/config.toml` stay when Twins rewrites its own tables.
-  Keys that you add inside a table tagged `# twins-managed` do not stay.
+  When `~/.claude.json` is missing, every entry is kept, and `codex-to-claude` writes the servers back to it.
+- Tables and whole-line comments that you add to `~/.codex/config.toml` stay, tool approvals of a migrated
+  server included. When that server changes in Claude, Twins replaces the keys of its own table and its `env`
+  table, together with keys and end-of-line comments that you added there. When the server is removed from
+  Claude, all its tables are removed.
 - The report never shows an unsupported value inside MCP `args` or `env`, because it can be
   a secret; it names the place and the type instead.
 - Temporary files get a random name. Twins never removes a file that it did not create.

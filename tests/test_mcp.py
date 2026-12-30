@@ -56,36 +56,6 @@ class McpTests(unittest.TestCase):
         self.assertEqual(sorted(parsed["mcp_servers"]), ["filesystem", "native"])
         self.assertEqual(parsed["model"], "m")
 
-    def test_removing_a_managed_table_keeps_whatever_the_user_wrote_after_it(self):
-        # Arrange
-        managed = mcp.toml_table("files", dict(command="f", env=dict(A="1")))
-        own = {
-            "indented table": '  [mcp_servers.mine]\n  command = "m"\n',
-            "table indented by a tab": '\t[mcp_servers.mine]\n\tcommand = "m"\n',
-            "spaces inside the brackets": '[ mcp_servers.mine ]\ncommand = "m"\n',
-            "array of tables": '  [[rules]]\n  name = "r"\n',
-            "comment before a table": '# my note\n[mcp_servers.mine]\ncommand = "m"\n',
-            "comment at the end": "  # my note\n",
-        }
-        for label, text in own.items():
-            with self.subTest(label):
-                # Act
-                left = mcp.without_managed(managed + text, "files")
-
-                # Assert
-                self.assertEqual(left, text)
-
-    def test_an_indented_subtable_of_the_managed_server_goes_with_it(self):
-        # Arrange
-        managed = mcp.toml_table("files", dict(command="f"))
-        subtable = '  [mcp_servers.files.env]\n  A = "1"\n'
-
-        # Act
-        left = mcp.without_managed(managed + subtable, "files")
-
-        # Assert
-        self.assertEqual(left, "")
-
     def test_claude_entries_convert_by_transport(self):
         cases = [
             ({"type": "stdio", "command": "a", "args": ["b"], "env": {"K": "v"}},

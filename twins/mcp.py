@@ -86,22 +86,89 @@ def toml_table(name, entry):
     return text
 
 
+def find_statements(text):
+    """Split valid TOML into headers, key/value pairs, comments and blank lines; a value can span lines."""
+    statements, pending = [], ""
+    for line in re.findall(r"[^\n]*\n|[^\n]+", text):
+        pending += line
+        try:
+            tomllib.loads(pending)
+        except tomllib.TOMLDecodeError:
+            continue
+        statements.append(pending)
+        pending = ""
+    return statements + ([pending] if pending else [])
+
+
+def get_header_path(statement):
+    """The key path of a `[table]` or `[[array]]` header, or None for any other statement."""
+    if not statement.lstrip().startswith("["):
+        return None
+    path, value = [], tomllib.loads(statement)
+    while value:
+        if isinstance(value, list):
+            value = value[0]
+            continue
+        key, value = next(iter(value.items()))
+        path.append(key)
+    return tuple(path)
+
+
+def is_comment(statement):
+    return statement.lstrip().startswith("#")
+
+
+def get_tag_name(statement):
+    return json.loads(statement[len(TAG):]) if statement.startswith(TAG) else None
+
+
+def is_tag_of_a_table(statements, index):
+    """True when the next header, key or value after this tag is the table of the server it names."""
+    following = (item for item in statements[index + 1:] if item.strip() and not is_comment(item))
+    return get_header_path(next(following, "")) == ("mcp_servers", get_tag_name(statements[index]))
+
+
 def managed_names(text):
-    return [json.loads(line[len(TAG):]) for line in text.splitlines() if line.startswith(TAG)]
+    statements = find_statements(text)
+    return [
+        get_tag_name(item) for index, item in enumerate(statements)
+        if item.startswith(TAG) and is_tag_of_a_table(statements, index)
+    ]
+
+
+def without_orphan_tags(text):
+    statements = find_statements(text)
+    return "".join(
+        item for index, item in enumerate(statements)
+        if not item.startswith(TAG) or is_tag_of_a_table(statements, index)
+    )
 
 
 def without_managed(text, name):
-    """Remove the managed table of `name`: its tag line up to the next foreign header or tag, comments excepted."""
-    key = toml_key(name)
-    own = (f"[mcp_servers.{key}]", f"[mcp_servers.{key}.")
-    kept, skipping = [], False
-    for line in text.splitlines(keepends=True):
-        if line.rstrip("\n") == TAG + json.dumps(name):
-            skipping = True
-            continue
-        content = line.lstrip()
-        if skipping and (line.startswith(TAG) or (content.startswith("[") and not content.startswith(own))):
-            skipping = False
-        if not skipping or content.startswith("#"):
-            kept.append(line)
+    """Remove the server `name` with every table below it; comments stay."""
+    server = ("mcp_servers", name)
+    kept, inside = [], False
+    for item in find_statements(text):
+        path = get_header_path(item)
+        if path is not None:
+            inside = path[:2] == server
+        if get_tag_name(item) != name and (not inside or is_comment(item)):
+            kept.append(item)
+    return "".join(kept)
+
+
+def with_managed(text, name, table):
+    """Put `table` in the place of the tables Twins wrote for `name`; its other tables and all comments stay."""
+    server = ("mcp_servers", name)
+    written = (server, (*server, "env"))
+    kept, inside = [], False
+    for item in find_statements(text):
+        path = get_header_path(item)
+        if path is not None:
+            inside = path in written
+        if get_tag_name(item) == name:
+            kept.append(table)
+            table = ""
+        elif not inside or is_comment(item) or not item.strip():
+            kept.append(item)
     return "".join(kept)

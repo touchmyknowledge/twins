@@ -62,42 +62,50 @@ def plan_config(plan, home, path):
         plan.in_place.add(path)
 
 
+def note_kept(plan, name, managed):
+    if name in managed:
+        plan.note(f"MCP server {name}: the entry of an earlier run is kept; it can be out of date.")
+
+
 def plan_servers(plan, home, config, text):
     state = home / ".claude.json"
+    source = read_json(state, None)
+    text = mcp.without_orphan_tags(text)
     managed = mcp.managed_names(text)
-    if managed and not state.is_file():
-        plan.note(f"No {state}; the MCP servers of an earlier run are kept.")
+    if source is None:
+        if managed:
+            plan.note(f"No {state}; the MCP servers of an earlier run are kept.")
         return text
-    source = read_json(state, {})
     servers = source.get("mcpServers", {})
     existing = config.get("mcp_servers", {})
-    tables, unconvertible = [], set()
     for name, server in servers.items():
         entry, unknown = mcp.claude_to_codex(server)
         for key in unknown:
             plan.skip(f"MCP server {name}: {key}", "no Codex equivalent")
         if entry is None:
-            unconvertible.add(name)
+            note_kept(plan, name, managed)
             continue
-        if name in existing and name not in managed:
-            native = mcp.without_empty_env({k: v for k, v in existing[name].items() if k in mcp.COMMON})
-            if native == entry:
+        if name in existing:
+            current = mcp.without_empty_env({k: v for k, v in existing[name].items() if k in mcp.COMMON})
+            if current == entry:
                 plan.in_place.add(f"mcp:{name}")
-            else:
+                continue
+            if name not in managed:
                 plan.conflict(f"MCP server {name}", "Codex already has a different server with this name; kept")
-            continue
+                continue
         try:
-            tables.append(mcp.toml_table(name, entry))
+            table = mcp.toml_table(name, entry)
         except ValueError as error:
-            unconvertible.add(name)
             plan.skip(f"MCP server {name}", str(error))
-    for name in managed:
-        if name in unconvertible and name in existing:
-            plan.note(f"MCP server {name}: the entry of an earlier run is kept; it can be out of date.")
+            note_kept(plan, name, managed)
             continue
-        text = mcp.without_managed(text, name)
-    for table in tables:
-        text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + table
+        if name in managed:
+            text = mcp.with_managed(text, name, table)
+        else:
+            text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + table
+    for name in managed:
+        if name not in servers:
+            text = mcp.without_managed(text, name)
     for location, values in source.get("projects", {}).items():
         if values.get("mcpServers"):
             plan.skip(f"MCP servers of project {location}", "project-scoped servers are not migrated")

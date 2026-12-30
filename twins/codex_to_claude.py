@@ -88,11 +88,12 @@ def plan_hooks(plan, codex, path, script):
 
 def plan_servers(plan, home, config, config_path):
     path = home / ".claude.json"
-    data = read_json(path, {})
+    state = read_json(path, None)
+    data = state or {}
     servers = dict(data.get("mcpServers", {}))
     managed = set(mcp.managed_names(config_path.read_text())) if config_path.is_file() else set()
     for name, server in config.get("mcp_servers", {}).items():
-        if name in managed:
+        if name in managed and state is not None:
             plan.note(f"MCP server {name} came from Claude through Twins; not copied back.")
             continue
         for tool, mode in mcp.approval_modes(server).items():

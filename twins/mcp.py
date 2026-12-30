@@ -91,7 +91,7 @@ def managed_names(text):
 
 
 def without_managed(text, name):
-    """Remove the managed table of `name`: its tag line up to the next foreign header or tag."""
+    """Remove the managed table of `name`: its tag line up to the next foreign header or tag, comments excepted."""
     key = toml_key(name)
     own = (f"[mcp_servers.{key}]", f"[mcp_servers.{key}.")
     kept, skipping = [], False
@@ -99,8 +99,9 @@ def without_managed(text, name):
         if line.rstrip("\n") == TAG + json.dumps(name):
             skipping = True
             continue
-        if skipping and (line.startswith(TAG) or (line.startswith("[") and not line.startswith(own))):
+        content = line.lstrip()
+        if skipping and (line.startswith(TAG) or (content.startswith("[") and not content.startswith(own))):
             skipping = False
-        if not skipping:
+        if not skipping or content.startswith("#"):
             kept.append(line)
     return "".join(kept)

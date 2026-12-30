@@ -63,10 +63,14 @@ def plan_config(plan, home, path):
 
 
 def plan_servers(plan, home, config, text):
-    source = read_json(home / ".claude.json", {})
+    state = home / ".claude.json"
+    managed = mcp.managed_names(text)
+    if managed and not state.is_file():
+        plan.note(f"No {state}; the MCP servers of an earlier run are kept.")
+        return text
+    source = read_json(state, {})
     servers = source.get("mcpServers", {})
     existing = config.get("mcp_servers", {})
-    managed = mcp.managed_names(text)
     tables, unconvertible = [], set()
     for name, server in servers.items():
         entry, unknown = mcp.claude_to_codex(server)

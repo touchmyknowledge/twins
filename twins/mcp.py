@@ -55,25 +55,29 @@ def toml_key(name):
     return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else json.dumps(name)
 
 
-def toml_value(value):
+def toml_value(field, value):
+    """Render a string or a list of strings; an error names the field and the type, since the value can be a secret."""
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, list) and all(isinstance(item, str) for item in value):
-        return "[" + ", ".join(toml_value(item) for item in value) + "]"
-    raise ValueError(f"unsupported value {value!r}")
+    if not isinstance(value, list):
+        raise ValueError(f"{field} is {type(value).__name__}, not a string or a list of strings")
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ValueError(f"{field}[{index}] is {type(item).__name__}, not a string")
+    return "[" + ", ".join(toml_value(field, item) for item in value) + "]"
 
 
 def toml_table(name, entry):
     """Render one managed table and prove that it parses back to `entry`."""
     key = toml_key(name)
     lines = [TAG + json.dumps(name), f"[mcp_servers.{key}]"]
-    lines += [f"{field} = {toml_value(entry[field])}" for field in ("command", "args", "url") if field in entry]
+    lines += [f"{field} = {toml_value(field, entry[field])}" for field in ("command", "args", "url") if field in entry]
     env = entry.get("env") or {}
     if not isinstance(env, dict):
         raise ValueError("env is not a table")
     if env:
         lines.append(f"[mcp_servers.{key}.env]")
-        lines += [f"{toml_key(k)} = {toml_value(v)}" for k, v in env.items()]
+        lines += [f"{toml_key(k)} = {toml_value(f'env.{k}', v)}" for k, v in env.items()]
     text = "\n".join(lines) + "\n"
     if tomllib.loads(text)["mcp_servers"][name] != entry:
         raise ValueError("does not read back as the same entry")

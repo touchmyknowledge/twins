@@ -204,3 +204,34 @@ class ClaudeToCodexTests(HomeTestCase):
             with self.subTest(path=str(path)):
                 self.assertIn(str(path), items)
         self.assertNotIn(str(self.home / ".claude/commands/hello.md"), items)
+
+    def test_an_unsupported_mcp_value_is_reported_by_field_and_type_only(self):
+        # Arrange
+        secret = "made-up-secret"
+        with_number = [
+            "--token",
+            secret,
+            8080,
+        ]
+        with_null = [
+            secret,
+            None,
+        ]
+        table = dict(token=secret)
+        cases = {
+            "args[2] is int, not a string": dict(args=with_number),
+            "args is dict, not a string or a list of strings": dict(args=table),
+            "env.KEYS is dict, not a string or a list of strings": dict(env=dict(KEYS=table)),
+            "env.KEYS[1] is NoneType, not a string": dict(env=dict(KEYS=with_null)),
+        }
+        for reason, fields in cases.items():
+            with self.subTest(reason):
+                servers = dict(demo=dict(command="demo", **fields))
+                (self.home / ".claude.json").write_text(json.dumps(dict(mcpServers=servers)))
+
+                # Act
+                _, report = self.twins("migrate", "claude-to-codex")
+
+                # Assert
+                self.assertIn(["MCP server demo", reason], report["not_migrated"])
+                self.assertNotIn(secret, json.dumps(report) + self.last_stderr)

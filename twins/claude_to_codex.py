@@ -56,6 +56,7 @@ def plan_config(plan, home, path):
     tomllib.loads(text)
     if text != original:
         plan.write(path, text)
+        plan.private.add(path)
     elif MARKER in text or mcp.TAG in text:
         plan.in_place.add(path)
 

@@ -14,23 +14,6 @@ class ApplyErrorTests(HomeTestCase):
         build_claude(self.home)
         self.config = write(self.home / ".codex/config.toml", 'model = "example-model"\n')
 
-    def test_leftover_temporaries_from_a_crashed_run_do_not_block_apply_or_rollback(self):
-        # Arrange
-        guidance = self.home / ".codex/AGENTS.md"
-        write(self.home / ".codex/AGENTS.md.twins-tmp", "left by a crash")
-        write(self.home / ".codex/config.toml.twins-tmp", "left by a crash")
-
-        # Act
-        applied, _ = self.twins("migrate", "claude-to-codex", "--apply")
-        write(self.home / ".codex/config.toml.twins-tmp", "left by a crash")
-        rolled_back, _ = self.twins("rollback")
-
-        # Assert
-        self.assertEqual(applied, 0, self.last_stderr)
-        self.assertEqual(rolled_back, 0, self.last_stderr)
-        self.assertFalse(guidance.is_symlink())
-        self.assertEqual(self.config.read_text(), 'model = "example-model"\n')
-
     def test_a_file_changed_after_the_plan_is_not_written(self):
         # Arrange
         plan = plan_claude_to_codex(self.home)

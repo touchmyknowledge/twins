@@ -233,5 +233,9 @@ class ClaudeToCodexTests(HomeTestCase):
                 _, report = self.twins("migrate", "claude-to-codex")
 
                 # Assert
-                self.assertIn(["MCP server demo", reason], report["not_migrated"])
+                expected = [
+                    "MCP server demo",
+                    reason,
+                ]
+                self.assertIn(expected, report["not_migrated"])
                 self.assertNotIn(secret, json.dumps(report) + self.last_stderr)

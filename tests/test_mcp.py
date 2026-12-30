@@ -19,6 +19,29 @@ class McpTests(unittest.TestCase):
         self.assertEqual(tomllib.loads(text)["mcp_servers"]["odd name.v2"], entry)
         self.assertEqual(mcp.managed_names(text), ["odd name.v2"])
 
+    def test_every_ascii_control_character_in_a_value_reads_back(self):
+        for code in [*range(32), 127]:
+            with self.subTest(code):
+                # Arrange
+                entry = dict(command="a", env=dict(KEY=f"x{chr(code)}y"))
+
+                # Act
+                text = mcp.toml_table("a", entry)
+
+                # Assert
+                self.assertEqual(tomllib.loads(text)["mcp_servers"]["a"], entry)
+
+    def test_an_error_about_an_env_name_that_utf8_cannot_hold_is_still_printable(self):
+        # Arrange
+        entry = dict(command="a", env={"\ud800": None})
+
+        # Act
+        with self.assertRaises(ValueError) as raised:
+            mcp.toml_table("a", entry)
+
+        # Assert
+        self.assertIn(b"\\ud800", str(raised.exception).encode())
+
     def test_removing_a_managed_table_keeps_its_neighbours(self):
         # Arrange
         head = 'model = "m"\n\n[mcp_servers.native]\ncommand = "n"\n\n'

@@ -58,7 +58,7 @@ def toml_key(name):
 def toml_value(field, value):
     """Render a string or a list of strings; an error names the field and the type, since the value can be a secret."""
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
     if not isinstance(value, list):
         raise ValueError(f"{field} is {type(value).__name__}, not a string or a list of strings")
     for index, item in enumerate(value):
@@ -77,7 +77,7 @@ def toml_table(name, entry):
         raise ValueError("env is not a table")
     if env:
         lines.append(f"[mcp_servers.{key}.env]")
-        lines += [f"{toml_key(k)} = {toml_value(f'env.{k}', v)}" for k, v in env.items()]
+        lines += [f"{toml_key(k)} = {toml_value(f'env.{toml_key(k)}', v)}" for k, v in env.items()]
     text = "\n".join(lines) + "\n"
     if tomllib.loads(text)["mcp_servers"][name] != entry:
         raise ValueError("does not read back as the same entry")

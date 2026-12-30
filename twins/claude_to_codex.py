@@ -54,9 +54,10 @@ def plan_config(plan, home, path):
         plan.conflict(path, "project_doc_fallback_filenames is set; add \"CLAUDE.md\" by hand")
     text = plan_servers(plan, home, config, text)
     tomllib.loads(text)
+    if text != original or mcp.TAG in text:
+        plan.mark_private(path)
     if text != original:
         plan.write(path, text)
-        plan.mark_private(path)
     elif MARKER in text or mcp.TAG in text:
         plan.in_place.add(path)
 
@@ -87,7 +88,7 @@ def plan_servers(plan, home, config, text):
             unconvertible.add(name)
             plan.skip(f"MCP server {name}", str(error))
     for name in managed:
-        if name in unconvertible:
+        if name in unconvertible and name in existing:
             plan.note(f"MCP server {name}: the entry of an earlier run is kept; it can be out of date.")
             continue
         text = mcp.without_managed(text, name)

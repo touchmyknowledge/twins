@@ -10,6 +10,8 @@ TAG = "# twins-managed mcp_servers "
 
 def claude_to_codex(server):
     """Return (codex entry or None, keys that were not migrated)."""
+    if not isinstance(server, dict):
+        return None, [f"{type(server).__name__} instead of an object"]
     kind = server.get("type", "stdio" if "command" in server else "http")
     unknown = sorted(set(server) - COMMON - {"type"})
     if kind == "stdio" and isinstance(server.get("command"), str):

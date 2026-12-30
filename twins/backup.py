@@ -39,7 +39,11 @@ def swap_in(path, create):
         raise
 
 
-def write_new(path, data, mode):
+def write_new(
+    path,
+    data,
+    mode,
+):
     """Create `path` with `mode` less the umask; fail when anything is already there."""
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as file:
         file.write(data)
@@ -54,12 +58,21 @@ def missing_parents(path):
     return list(reversed(missing))
 
 
-def replace_with(path, content, original, private):
+def replace_with(
+    path,
+    content,
+    original,
+    private,
+):
     def create(temporary):
         if isinstance(content, Link):
             temporary.symlink_to(content.target)
             return
-        write_new(temporary, content.encode(), PRIVATE if private or original is not None else ORDINARY)
+        write_new(
+            temporary,
+            content.encode(),
+            PRIVATE if private or original is not None else ORDINARY,
+        )
         if original is not None:
             shutil.copymode(original, temporary)
 
@@ -68,8 +81,12 @@ def replace_with(path, content, original, private):
 
 def restore(path, backup):
     def create(temporary):
-        write_new(temporary, b"", PRIVATE)
-        shutil.copy2(backup, temporary)
+        write_new(
+            temporary,
+            Path(backup).read_bytes(),
+            PRIVATE,
+        )
+        shutil.copystat(backup, temporary)
 
     swap_in(path, create)
 
@@ -78,7 +95,11 @@ def apply(plan, home):
     """Write every planned path; the manifest names each backup before its file changes."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     directory = home / BACKUPS / f"{stamp}-{plan.direction}"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    directory.mkdir(
+        mode=0o700,
+        parents=True,
+        exist_ok=False,
+    )
     try:
         write_all(plan, directory, stamp)
     except ApplyError:
@@ -107,7 +128,12 @@ def write_all(plan, directory, stamp):
         manifest["entries"].append(entry)
         store.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         path.parent.mkdir(parents=True, exist_ok=True)
-        replace_with(path, content, None if entry["created"] else path, path in plan.private)
+        replace_with(
+            path,
+            content,
+            None if entry["created"] else path,
+            path in plan.private,
+        )
         if state_of(path) != written_state(entry):
             raise ApplyError(f"Read-back check failed for {path}", directory)
 

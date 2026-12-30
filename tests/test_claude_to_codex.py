@@ -329,3 +329,30 @@ class ClaudeToCodexTests(HomeTestCase):
                 self.assertEqual(report["writes"], [])
                 self.assertEqual(any("chmod 600" in note for note in report["notes"]), named)
                 self.assertNotIn("made-up-secret", json.dumps(report))
+
+    def test_a_missing_claude_state_file_keeps_the_migrated_servers(self):
+        # Arrange
+        servers, _ = self.get_migrated_servers(demo=dict(command="demo"))
+        (self.home / ".claude.json").unlink()
+
+        # Act
+        _, report = self.twins(
+            "migrate",
+            "claude-to-codex",
+            "--apply",
+        )
+
+        # Assert
+        config = tomllib.loads((self.home / ".codex/config.toml").read_text())
+        self.assertEqual(config["mcp_servers"], servers)
+        self.assertTrue(any(".claude.json" in note and "kept" in note for note in report["notes"]))
+
+    def test_a_missing_claude_state_file_gets_no_note_when_nothing_was_migrated(self):
+        # Arrange
+        (self.home / ".claude.json").unlink()
+
+        # Act
+        _, report = self.twins("migrate", "claude-to-codex")
+
+        # Assert
+        self.assertFalse(any(".claude.json" in note for note in report["notes"]))

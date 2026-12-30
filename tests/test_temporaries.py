@@ -58,6 +58,40 @@ class ForeignNeighbourTests(HomeTestCase):
         self.assertEqual(taken.read_text(), "of another run")
         self.assertEqual(self.config.read_text(), 'model = "example-model"\n')
 
+    def test_an_error_before_the_temporary_exists_keeps_a_foreign_file_of_that_name(self):
+        # Arrange
+        taken = write(self.home / f".codex/config.toml.{FIXED}.twins-tmp", "of another run")
+        real_open = os.open
+
+        def fail_on_temporary(path, *rest, **options):
+            if str(path).endswith(".twins-tmp"):
+                raise OSError("no more handles")
+            return real_open(path, *rest, **options)
+
+        # Act
+        with mock.patch("secrets.token_hex", return_value=FIXED), mock.patch("os.open", fail_on_temporary):
+            code, _ = self.twins("migrate", "claude-to-codex", "--apply")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertIn("no more handles", self.last_stderr)
+        self.assertEqual(taken.read_text(), "of another run")
+
+    def test_a_failed_write_of_the_content_leaves_no_temporary(self):
+        # Arrange
+        def fail(descriptor, mode):
+            os.close(descriptor)
+            raise OSError("disk full")
+
+        # Act
+        with mock.patch("twins.backup.open", fail, create=True):
+            code, _ = self.twins("migrate", "claude-to-codex", "--apply")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertIn("disk full", self.last_stderr)
+        self.assertEqual(find_temporaries(self.home), [])
+
     def test_a_failed_replacement_of_a_link_or_a_file_leaves_no_temporary(self):
         # Arrange
         replace = os.replace
@@ -123,6 +157,25 @@ class ModeTests(HomeTestCase):
 
         # Assert
         self.assertEqual(get_mode(Path(report["backup"])), 0o700)
+
+    def test_the_preview_names_an_existing_private_file_only_when_others_can_access_it(self):
+        # Arrange
+        build_claude(self.home)
+        config = write(self.home / ".codex/config.toml", 'model = "example-model"\n')
+        expected = {
+            0o644: True,
+            0o620: True,
+            0o600: False,
+        }
+        for mode, named in expected.items():
+            with self.subTest(oct(mode)):
+                os.chmod(config, mode)
+
+                # Act
+                _, report = self.twins("migrate", "claude-to-codex")
+
+                # Assert
+                self.assertEqual(any("chmod 600" in note for note in report["notes"]), named)
 
     def test_an_existing_config_keeps_its_mode(self):
         # Arrange

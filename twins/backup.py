@@ -26,14 +26,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def swap_in(path, create):
-    """Let `create` make a new file beside `path`, then move it over; a file already there is never touched."""
+def swap_in(path, create, finish):
+    """Make a new file beside `path`, finish it, move it over; remove only what this call created."""
     temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.twins-tmp")
+    create(temporary)
     try:
-        create(temporary)
+        finish(temporary)
         os.replace(temporary, path)
-    except FileExistsError:
-        raise
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -45,8 +44,13 @@ def write_new(
     mode,
 ):
     """Create `path` with `mode` less the umask; fail when anything is already there."""
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as file:
-        file.write(data)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with open(descriptor, "wb") as file:
+            file.write(data)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def missing_parents(path):
@@ -73,22 +77,36 @@ def replace_with(
             content.encode(),
             PRIVATE if private or original is not None else ORDINARY,
         )
-        if original is not None:
+
+    def finish(temporary):
+        if original is not None and not isinstance(content, Link):
             shutil.copymode(original, temporary)
 
-    swap_in(path, create)
+    swap_in(
+        path,
+        create,
+        finish,
+    )
 
 
 def restore(path, backup):
+    data = Path(backup).read_bytes()
+
     def create(temporary):
         write_new(
             temporary,
-            Path(backup).read_bytes(),
+            data,
             PRIVATE,
         )
+
+    def finish(temporary):
         shutil.copystat(backup, temporary)
 
-    swap_in(path, create)
+    swap_in(
+        path,
+        create,
+        finish,
+    )
 
 
 def apply(plan, home):

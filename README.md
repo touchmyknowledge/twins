@@ -55,7 +55,7 @@ A skill added later gets an adapter on the next `--apply`.
   For an MCP server that Twins migrated:
   - it is left untouched while its `command`, `args`, `url` and `env` equal those in Claude;
   - when they differ, Twins writes the server from Claude again. Tool approvals stay. Other settings that
-    you added to it are removed, and the report names them;
+    you added to it are removed, and the report names them, `env` variables included;
   - when it can no longer be converted, its earlier entry stays, with a note in the report;
   - when it is gone from Claude, all its tables are removed, with a note in the report.
 - When `~/.claude.json` is missing, `claude-to-codex` keeps every migrated server, and `codex-to-claude`

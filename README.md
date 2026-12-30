@@ -51,6 +51,8 @@ A skill added later gets an adapter on the next `--apply`.
   because MCP `env` values can hold secrets. A file that already exists keeps its mode;
   the report has a note when other users can access it.
 - Each new backup folder is open to its owner only (0700).
+- An MCP server that Twins migrated before and can no longer convert keeps its earlier entry
+  in `~/.codex/config.toml`, with a note in the report. A server removed from Claude is removed there too.
 - The report never shows an unsupported value inside MCP `args` or `env`, because it can be
   a secret; it names the place and the type instead.
 - Temporary files get a random name. Twins never removes a file that it did not create.

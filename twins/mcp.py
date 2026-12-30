@@ -90,7 +90,10 @@ def find_statements(text):
     """Split valid TOML into headers, key/value pairs, comments and blank lines; a value can span lines."""
     statements, pending = [], ""
     for line in re.findall(r"[^\n]*\n|[^\n]+", text):
+        can_end_here = not pending or re.search(r"\"{3}|'{3}|[\]}]", line)
         pending += line
+        if not can_end_here:
+            continue
         try:
             tomllib.loads(pending)
         except tomllib.TOMLDecodeError:
@@ -114,61 +117,94 @@ def get_header_path(statement):
     return tuple(path)
 
 
+def find_regions(text):
+    """The statements grouped by table: (header path, statements with the header first); the root path is ()."""
+    regions = [((), [])]
+    for item in find_statements(text):
+        path = get_header_path(item)
+        if path is not None:
+            regions.append((path, []))
+        regions[-1][1].append(item)
+    return regions
+
+
 def is_comment(statement):
     return statement.lstrip().startswith("#")
 
 
+def is_comment_or_blank(statement):
+    return is_comment(statement) or not statement.strip()
+
+
+def is_tool_setting(statement):
+    """True for a `tools...` key, which holds the approvals of the user."""
+    return not is_comment_or_blank(statement) and "tools" in tomllib.loads(statement)
+
+
 def get_tag_name(statement):
-    return json.loads(statement[len(TAG):]) if statement.startswith(TAG) else None
+    """The server a Twins tag names; None for any other statement, a comment that only looks like a tag included."""
+    if not statement.startswith(TAG):
+        return None
+    try:
+        name = json.loads(statement[len(TAG):])
+    except ValueError:
+        return None
+    return name if isinstance(name, str) else None
 
 
-def is_tag_of_a_table(statements, index):
-    """True when the next header, key or value after this tag is the table of the server it names."""
-    following = (item for item in statements[index + 1:] if item.strip() and not is_comment(item))
-    return get_header_path(next(following, "")) == ("mcp_servers", get_tag_name(statements[index]))
+def find_live_tags(statements):
+    """The indexes of the tags with the table of their server somewhere after them."""
+    live, tables = set(), set()
+    for index in range(len(statements) - 1, -1, -1):
+        tables.add(get_header_path(statements[index]))
+        name = get_tag_name(statements[index])
+        if name is not None and ("mcp_servers", name) in tables:
+            live.add(index)
+    return live
 
 
 def managed_names(text):
     statements = find_statements(text)
-    return [
-        get_tag_name(item) for index, item in enumerate(statements)
-        if item.startswith(TAG) and is_tag_of_a_table(statements, index)
-    ]
+    return [get_tag_name(statements[index]) for index in sorted(find_live_tags(statements))]
 
 
-def without_orphan_tags(text):
+def create_config_without_orphan_tags(text):
     statements = find_statements(text)
+    live = find_live_tags(statements)
     return "".join(
         item for index, item in enumerate(statements)
-        if not item.startswith(TAG) or is_tag_of_a_table(statements, index)
+        if index in live or get_tag_name(item) is None
     )
 
 
 def without_managed(text, name):
     """Remove the server `name` with every table below it; comments stay."""
-    server = ("mcp_servers", name)
-    kept, inside = [], False
-    for item in find_statements(text):
-        path = get_header_path(item)
-        if path is not None:
-            inside = path[:2] == server
-        if get_tag_name(item) != name and (not inside or is_comment(item)):
-            kept.append(item)
+    kept = []
+    for path, items in find_regions(text):
+        if path[:2] == ("mcp_servers", name):
+            items = filter(is_comment, items)
+        kept += [item for item in items if get_tag_name(item) != name]
     return "".join(kept)
 
 
-def with_managed(text, name, table):
-    """Put `table` in the place of the tables Twins wrote for `name`; its other tables and all comments stay."""
+def create_config_with_server(text, name, table):
+    """Write the managed server `name` anew in its place; of its old text only tool approvals and comments stay."""
     server = ("mcp_servers", name)
-    written = (server, (*server, "env"))
-    kept, inside = [], False
-    for item in find_statements(text):
-        path = get_header_path(item)
-        if path is not None:
-            inside = path in written
-        if get_tag_name(item) == name:
-            kept.append(table)
-            table = ""
-        elif not inside or is_comment(item) or not item.strip():
-            kept.append(item)
+    env_path = (*server, "env")
+    new = {path: "".join(items) for path, items in find_regions(table)}
+    regions = find_regions(text)
+    has_env = any(path == env_path for path, _ in regions)
+    kept = []
+    for path, items in regions:
+        if path[:2] != server or path[2:3] == ("tools",):
+            kept += items
+        elif path == server:
+            body = [item for item in items[1:] if is_comment_or_blank(item) or is_tool_setting(item)]
+            end = len(body)
+            while end and is_comment_or_blank(body[end - 1]):
+                end -= 1
+            env = "" if has_env else new.get(env_path, "")
+            kept += [new[server], *body[:end], env, *body[end:]]
+        else:
+            kept += [new.get(path, ""), *filter(is_comment_or_blank, items)]
     return "".join(kept)

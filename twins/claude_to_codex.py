@@ -70,7 +70,7 @@ def note_kept(plan, name, managed):
 def plan_servers(plan, home, config, text):
     state = home / ".claude.json"
     source = read_json(state, None)
-    text = mcp.without_orphan_tags(text)
+    text = mcp.create_config_without_orphan_tags(text)
     managed = mcp.managed_names(text)
     if source is None:
         if managed:
@@ -100,12 +100,16 @@ def plan_servers(plan, home, config, text):
             note_kept(plan, name, managed)
             continue
         if name in managed:
-            text = mcp.with_managed(text, name, table)
+            text = mcp.create_config_with_server(text, name, table)
+            dropped = sorted(set(existing[name]) - mcp.COMMON - {"tools"})
+            if dropped:
+                plan.note(f"MCP server {name}: written from Claude again; removed its Codex settings: {', '.join(dropped)}.")
         else:
             text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + table
     for name in managed:
         if name not in servers:
             text = mcp.without_managed(text, name)
+            plan.note(f"MCP server {name}: removed from Codex, because Claude no longer has it.")
     for location, values in source.get("projects", {}).items():
         if values.get("mcpServers"):
             plan.skip(f"MCP servers of project {location}", "project-scoped servers are not migrated")

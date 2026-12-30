@@ -51,6 +51,7 @@ A skill added later gets an adapter on the next `--apply`.
   because MCP `env` values can hold secrets. A file that already exists keeps its mode;
   the report has a note when other users can access it.
 - Each new backup folder is open to its owner only (0700).
+- The report never shows a value of MCP `args` or `env`; it names the field and its type.
 - Temporary files get a random name. Twins never removes a file that it did not create.
   A killed run can leave a `*.twins-tmp` file behind; delete it by hand.
 - A second `--apply` with no source change writes nothing.

@@ -147,19 +147,14 @@ class ManagedServerTests(HomeTestCase):
         is_file = type(self.state).is_file
         answers = iter([True])
 
-        def vanish(path, **options):
+        def is_there_once(path, **options):
             return next(answers, False) if path == self.state else is_file(path, **options)
 
         # Act
-        with mock.patch.object(type(self.state), "is_file", vanish):
-            code, _ = self.twins(
-                "migrate",
-                "claude-to-codex",
-                "--apply",
-            )
+        with mock.patch.object(type(self.state), "is_file", is_there_once):
+            self.get_report()
 
         # Assert
-        self.assertEqual(code, 0, self.last_stderr)
         self.assertEqual(self.config.read_text(), before)
 
     def test_a_missing_state_file_gets_no_note_when_nothing_was_migrated(self):
@@ -187,19 +182,145 @@ class ManagedServerTests(HomeTestCase):
         self.assertNotIn(mcp.TAG, cleaned)
         self.assertEqual(self.get_servers()["files"], dict(command="own"))
 
-    def test_the_other_direction_gives_a_lost_state_file_its_servers_back(self):
+    def test_the_other_direction_does_not_create_a_state_file_without_the_migrated_servers(self):
         # Arrange
-        self.get_report_for(files=dict(command="f"))
+        self.get_report_for(files=dict(command="f"), docs=dict(command="d"))
+        self.config.write_text(self.config.read_text() + '[mcp_servers.own]\ncommand = "o"\n')
+        before = self.config.read_text()
         self.state.unlink()
 
         # Act
-        self.get_report("codex-to-claude")
+        report = self.get_report("codex-to-claude")
         self.get_report()
 
         # Assert
-        restored = json.loads(self.state.read_text())["mcpServers"]
-        self.assertEqual(restored["files"]["command"], "f")
-        self.assertEqual(self.get_servers()["files"], dict(command="f"))
+        self.assertFalse(self.state.exists())
+        self.assertIn("MCP servers", [item for item, _ in report["not_migrated"]])
+        self.assertEqual(self.config.read_text(), before)
+
+    def test_a_state_file_that_is_not_an_object_stops_both_directions(self):
+        # Arrange
+        self.get_report_for(files=dict(command="f"))
+        before = self.config.read_text()
+        for content in ("null", "[]", "false"):
+            for direction in ("claude-to-codex", "codex-to-claude"):
+                with self.subTest(f"{content} {direction}"):
+                    self.state.write_text(content)
+
+                    # Act
+                    code, _ = self.twins(
+                        "migrate",
+                        direction,
+                        "--apply",
+                    )
+
+                    # Assert
+                    self.assertEqual(code, 2)
+                    self.assertIn("is not a JSON object", self.last_stderr)
+                    self.assertEqual(self.state.read_text(), content)
+                    self.assertEqual(self.config.read_text(), before)
+
+    def test_a_changed_server_keeps_approvals_and_loses_settings_of_the_old_connection(self):
+        # Arrange
+        self.get_report_for(files=dict(type="http", url="https://a.invalid"))
+        self.config.write_text(
+            self.config.read_text()
+            + 'startup_timeout_sec = 20\ntools.read.approval_mode = "prompt"\n'
+            + '[mcp_servers.files.http_headers]\nAuthorization = "made-up-secret"\n'
+            + '[mcp_servers.files.tools.write]\napproval_mode = "approve"\n'
+        )
+        changed = {
+            "another address": dict(type="http", url="https://b.invalid"),
+            "a command": dict(command="f", env=dict(A="1")),
+        }
+        start = self.config.read_text()
+        for label, server in changed.items():
+            with self.subTest(label):
+                self.config.write_text(start)
+
+                # Act
+                report = self.get_report_for(files=server)
+
+                # Assert
+                written = self.get_servers()["files"]
+                approvals = dict(read=dict(approval_mode="prompt"), write=dict(approval_mode="approve"))
+                self.assertEqual(written.pop("tools"), approvals)
+                server.pop("type", None)
+                self.assertEqual(written, server)
+                self.assertTrue(any("http_headers, startup_timeout_sec" in note for note in report["notes"]))
+                self.assertNotIn("made-up-secret", json.dumps(report))
+
+    def test_a_comment_in_the_main_table_does_not_move_under_env(self):
+        # Arrange
+        self.get_report_for(files=dict(command="f", env=dict(A="1")))
+        self.config.write_text(self.config.read_text().replace('command = "f"\n', 'command = "f"\n# enabled = false\n'))
+
+        # Act
+        self.get_report_for(files=dict(command="g", env=dict(A="1")))
+        self.config.write_text(self.config.read_text().replace("# enabled", "enabled"))
+
+        # Assert
+        self.assertEqual(self.get_servers()["files"], dict(command="g", enabled=False, env=dict(A="1")))
+
+    def test_a_new_env_table_does_not_take_the_comment_of_the_next_table(self):
+        # Arrange
+        self.get_report_for(files=dict(command="f"))
+        note = '\n# my note\n[mcp_servers.mine]\ncommand = "m"\n'
+        self.config.write_text(self.config.read_text() + note)
+
+        # Act
+        self.get_report_for(files=dict(command="f", env=dict(A="1")))
+
+        # Assert
+        self.assertTrue(self.config.read_text().endswith(note))
+        self.assertEqual(self.get_servers()["files"]["env"], dict(A="1"))
+
+    def test_a_tag_works_with_other_tables_between_it_and_its_server(self):
+        between = {
+            "own env first": '[mcp_servers.files.env]\nA = "1"\n',
+            "table of the user": '[mcp_servers.mine]\ncommand = "m"\n',
+        }
+        for label, table in between.items():
+            with self.subTest(label):
+                # Arrange
+                write(self.config, TAG + table + '[mcp_servers.files]\ncommand = "f"\n')
+
+                # Act
+                self.get_report_for(files=dict(command="g", env=dict(B="2")))
+                changed = self.get_servers()["files"]
+                report = self.get_report_for()
+
+                # Assert
+                self.assertEqual(changed, dict(command="g", env=dict(B="2")))
+                self.assertNotIn("files", self.get_servers())
+                self.assertEqual("mine" in self.get_servers(), "mine" in table)
+                self.assertTrue(any("MCP server files: removed" in note for note in report["notes"]))
+
+    def test_a_comment_that_only_looks_like_a_tag_stays(self):
+        for text in ("are listed below", "7"):
+            with self.subTest(text):
+                # Arrange
+                comment = f"{mcp.TAG}{text}\n"
+                write(self.config, comment)
+
+                # Act
+                self.get_report_for(files=dict(command="f"))
+
+                # Assert
+                self.assertIn(comment, self.config.read_text())
+
+    def test_a_long_value_is_not_parsed_again_at_every_line(self):
+        # Arrange
+        lines = "a line of the instructions\n" * 1000
+        loads = tomllib.loads
+
+        # Act
+        with mock.patch("twins.mcp.tomllib.loads", side_effect=loads) as counted:
+            statements = mcp.find_statements(f'text = """\n{lines}"""\nmodel = "m"\n')
+
+        # Assert
+        self.assertEqual(len(statements), 2)
+        self.assertLess(counted.call_count, 5)
 
     def test_removing_a_server_keeps_the_comments_beside_it(self):
         # Arrange

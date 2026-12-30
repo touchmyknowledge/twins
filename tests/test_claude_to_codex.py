@@ -274,7 +274,7 @@ class ClaudeToCodexTests(HomeTestCase):
                 self.assertIn("MCP server demo", " ".join(item for item, _ in report["not_migrated"]))
                 self.assertEqual(again["writes"], [])
                 self.assertEqual(repaired["demo"], dict(command="fixed"))
-                self.assertFalse(any("MCP server demo" in note for note in clean["notes"]))
+                self.assertFalse(any("MCP server demo" in note and "kept" in note for note in clean["notes"]))
 
     def test_an_unconvertible_server_without_an_earlier_entry_gets_no_note(self):
         # Arrange

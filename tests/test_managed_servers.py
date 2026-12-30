@@ -275,26 +275,87 @@ class ManagedServerTests(HomeTestCase):
         self.assertTrue(self.config.read_text().endswith(note))
         self.assertEqual(self.get_servers()["files"]["env"], dict(A="1"))
 
-    def test_a_tag_works_with_other_tables_between_it_and_its_server(self):
-        between = {
-            "own env first": '[mcp_servers.files.env]\nA = "1"\n',
-            "table of the user": '[mcp_servers.mine]\ncommand = "m"\n',
+    def test_a_tag_works_when_the_env_table_stands_first(self):
+        # Arrange
+        write(self.config, TAG + '[mcp_servers.files.env]\nA = "1"\n[mcp_servers.files]\ncommand = "f"\n')
+
+        # Act
+        self.get_report_for(files=dict(command="g", env=dict(B="2")))
+        changed = self.get_servers()["files"]
+        report = self.get_report_for()
+
+        # Assert
+        self.assertEqual(changed, dict(command="g", env=dict(B="2")))
+        self.assertEqual(self.get_servers(), {})
+        self.assertTrue(any("MCP server files: removed" in note for note in report["notes"]))
+
+    def test_a_server_apart_from_its_tag_is_left_to_the_user_and_named(self):
+        own = {
+            "behind another table": '[mcp_servers.mine]\ncommand = "m"\n[mcp_servers.files]\ncommand = "own"\n',
+            "inline": '[mcp_servers]\nfiles = { command = "own" }\n',
+            "dotted": 'mcp_servers.files.command = "own"\n',
         }
-        for label, table in between.items():
-            with self.subTest(label):
+        for label, text in own.items():
+            for servers in (dict(), dict(files=dict(command="g"))):
+                with self.subTest(f"{label} {list(servers)}"):
+                    # Arrange
+                    write(self.config, TAG + text)
+
+                    # Act
+                    report = self.get_report_for(**servers)
+
+                    # Assert
+                    self.assertEqual(self.get_servers()["files"], dict(command="own"))
+                    self.assertTrue(any("files" in note and "yours" in note for note in report["notes"]))
+
+    def test_a_file_without_a_final_newline_gets_a_valid_env_table(self):
+        for ending in ("", " # keep"):
+            with self.subTest(ending):
                 # Arrange
-                write(self.config, TAG + table + '[mcp_servers.files]\ncommand = "f"\n')
+                last = f'tools.read.approval_mode = "prompt"{ending}'
+                write(self.config, f'{TAG}[mcp_servers.files]\ncommand = "f"\n{last}')
 
                 # Act
-                self.get_report_for(files=dict(command="g", env=dict(B="2")))
-                changed = self.get_servers()["files"]
-                report = self.get_report_for()
+                self.get_report_for(files=dict(command="f", env=dict(A="1")))
+                again = self.get_report_for(files=dict(command="f", env=dict(A="1")))
 
                 # Assert
-                self.assertEqual(changed, dict(command="g", env=dict(B="2")))
-                self.assertNotIn("files", self.get_servers())
-                self.assertEqual("mine" in self.get_servers(), "mine" in table)
-                self.assertTrue(any("MCP server files: removed" in note for note in report["notes"]))
+                self.assertEqual(self.get_servers()["files"]["env"], dict(A="1"))
+                self.assertIn(last + "\n", self.config.read_text())
+                self.assertEqual(again["writes"], [])
+
+    def test_a_removed_env_variable_is_named_without_its_value(self):
+        # Arrange
+        server = dict(command="f", env=dict(A="1"))
+        self.get_report_for(files=server)
+        self.config.write_text(self.config.read_text() + 'MINE = "made-up-secret"\n')
+
+        # Act
+        report = self.get_report_for(files=server)
+
+        # Assert
+        self.assertTrue(any("env.MINE" in note for note in report["notes"]))
+        self.assertNotIn("made-up-secret", json.dumps(report))
+
+    def test_a_linked_config_is_a_conflict_without_a_note_about_removal(self):
+        # Arrange
+        self.get_report_for(files=dict(command="f"))
+        real = self.home / "dotfiles.toml"
+        self.config.rename(real)
+        self.config.symlink_to(real)
+        self.state.write_text("{}")
+
+        # Act
+        _, report = self.twins(
+            "migrate",
+            "claude-to-codex",
+            "--apply",
+        )
+
+        # Assert
+        self.assertIn(str(self.config), [path for path, _ in report["conflicts"]])
+        self.assertFalse(any("MCP server files" in note for note in report["notes"]))
+        self.assertIn("files", self.get_servers())
 
     def test_a_comment_that_only_looks_like_a_tag_stays(self):
         for text in ("are listed below", "7"):
@@ -311,7 +372,7 @@ class ManagedServerTests(HomeTestCase):
 
     def test_a_long_value_is_not_parsed_again_at_every_line(self):
         # Arrange
-        lines = "a line of the instructions\n" * 1000
+        lines = "- [ ] a line of the [instructions](https://x.invalid) {x}\n" * 1000
         loads = tomllib.loads
 
         # Act
@@ -344,3 +405,14 @@ class ManagedServerTests(HomeTestCase):
 
         # Assert
         self.assertEqual(json.loads(self.state.read_text())["mcpServers"]["files"]["command"], "own")
+
+    def test_approvals_left_without_their_server_are_a_conflict_not_a_managed_server(self):
+        # Arrange
+        write(self.config, TAG + '[mcp_servers.files.tools.read]\napproval_mode = "approve"\n')
+
+        # Act
+        report = self.get_report_for(files=dict(command="f"))
+
+        # Assert
+        self.assertIn("MCP server files", [item for item, _ in report["conflicts"]])
+        self.assertEqual(self.get_servers()["files"], dict(tools=dict(read=dict(approval_mode="approve"))))

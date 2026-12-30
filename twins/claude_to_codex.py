@@ -52,13 +52,16 @@ def plan_config(plan, home, path):
         text = f"# {MARKER}\nproject_doc_fallback_filenames = [\"CLAUDE.md\"]\n\n" + text
     elif "CLAUDE.md" not in fallback:
         plan.conflict(path, "project_doc_fallback_filenames is set; add \"CLAUDE.md\" by hand")
+    noted = len(plan.notes)
     text = plan_servers(plan, home, config, text)
     tomllib.loads(text)
-    if text != original or mcp.TAG in text:
+    changed = text != original
+    if changed and not plan.write(path, text):
+        del plan.notes[noted:]
+        return
+    if changed or mcp.TAG in text:
         plan.mark_private(path)
-    if text != original:
-        plan.write(path, text)
-    elif MARKER in text or mcp.TAG in text:
+    if not changed and (MARKER in text or mcp.TAG in text):
         plan.in_place.add(path)
 
 
@@ -70,14 +73,16 @@ def note_kept(plan, name, managed):
 def plan_servers(plan, home, config, text):
     state = home / ".claude.json"
     source = read_json(state, None)
-    text = mcp.create_config_without_orphan_tags(text)
-    managed = mcp.managed_names(text)
+    existing = config.get("mcp_servers", {})
+    text, managed, orphans = mcp.find_managed(text)
+    for name in orphans:
+        if name in existing and name not in managed:
+            plan.note(f"MCP server {name}: its table does not follow its Twins tag; Twins takes the server as yours.")
     if source is None:
         if managed:
             plan.note(f"No {state}; the MCP servers of an earlier run are kept.")
         return text
     servers = source.get("mcpServers", {})
-    existing = config.get("mcp_servers", {})
     for name, server in servers.items():
         entry, unknown = mcp.claude_to_codex(server)
         for key in unknown:
@@ -102,8 +107,9 @@ def plan_servers(plan, home, config, text):
         if name in managed:
             text = mcp.create_config_with_server(text, name, table)
             dropped = sorted(set(existing[name]) - mcp.COMMON - {"tools"})
+            dropped += [f"env.{key}" for key in sorted(set(current.get("env", {})) - set(entry.get("env", {})))]
             if dropped:
-                plan.note(f"MCP server {name}: written from Claude again; removed its Codex settings: {', '.join(dropped)}.")
+                plan.note(f"MCP server {name}: written from Claude again; no longer in Codex: {', '.join(dropped)}.")
         else:
             text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + table
     for name in managed:

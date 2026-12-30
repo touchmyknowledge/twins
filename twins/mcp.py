@@ -88,9 +88,12 @@ def toml_table(name, entry):
 
 def find_statements(text):
     """Split valid TOML into headers, key/value pairs, comments and blank lines; a value can span lines."""
-    statements, pending = [], ""
+    statements, pending, end = [], "", ""
     for line in re.findall(r"[^\n]*\n|[^\n]+", text):
-        can_end_here = not pending or re.search(r"\"{3}|'{3}|[\]}]", line)
+        if not pending:
+            long_text = re.match(r"""[^=\n]*=\s*(\"{3}|'{3})""", line)
+            end = re.escape(long_text[1]) if long_text else r"""\"{3}|'{3}|[\]}]"""
+        can_end_here = not pending or re.search(end, line)
         pending += line
         if not can_end_here:
             continue
@@ -152,29 +155,32 @@ def get_tag_name(statement):
     return name if isinstance(name, str) else None
 
 
-def find_live_tags(statements):
-    """The indexes of the tags with the table of their server somewhere after them."""
-    live, tables = set(), set()
-    for index in range(len(statements) - 1, -1, -1):
-        tables.add(get_header_path(statements[index]))
-        name = get_tag_name(statements[index])
-        if name is not None and ("mcp_servers", name) in tables:
-            live.add(index)
-    return live
+def is_live_tag(statements, index):
+    """True when the next table after this tag belongs to the server it names, and the server has its own table."""
+    server = ("mcp_servers", get_tag_name(statements[index]))
+    later = [path for path in map(get_header_path, statements[index + 1:]) if path is not None]
+    return server in later and later[0][:2] == server
+
+
+def find_managed(text):
+    """(`text` without the tags that have no table, names of the live tags, names of the others)."""
+    statements = find_statements(text)
+    kept, live, orphans = [], [], []
+    for index, item in enumerate(statements):
+        name = get_tag_name(item)
+        if name is None:
+            kept.append(item)
+        elif is_live_tag(statements, index):
+            kept.append(item)
+            live.append(name)
+        else:
+            orphans.append(name)
+    return "".join(kept), live, orphans
 
 
 def managed_names(text):
-    statements = find_statements(text)
-    return [get_tag_name(statements[index]) for index in sorted(find_live_tags(statements))]
-
-
-def create_config_without_orphan_tags(text):
-    statements = find_statements(text)
-    live = find_live_tags(statements)
-    return "".join(
-        item for index, item in enumerate(statements)
-        if index in live or get_tag_name(item) is None
-    )
+    _, live, _ = find_managed(text)
+    return live
 
 
 def without_managed(text, name):
@@ -187,12 +193,20 @@ def without_managed(text, name):
     return "".join(kept)
 
 
+def split_trailing_comments(items):
+    """(items up to the last setting, comments and blank lines after it)."""
+    end = len(items)
+    while end and is_comment_or_blank(items[end - 1]):
+        end -= 1
+    return items[:end], items[end:]
+
+
 def create_config_with_server(text, name, table):
     """Write the managed server `name` anew in its place; of its old text only tool approvals and comments stay."""
     server = ("mcp_servers", name)
     env_path = (*server, "env")
     new = {path: "".join(items) for path, items in find_regions(table)}
-    regions = find_regions(text)
+    regions = find_regions(text if text.endswith("\n") else text + "\n")
     has_env = any(path == env_path for path, _ in regions)
     kept = []
     for path, items in regions:
@@ -200,11 +214,9 @@ def create_config_with_server(text, name, table):
             kept += items
         elif path == server:
             body = [item for item in items[1:] if is_comment_or_blank(item) or is_tool_setting(item)]
-            end = len(body)
-            while end and is_comment_or_blank(body[end - 1]):
-                end -= 1
+            settings, comments = split_trailing_comments(body)
             env = "" if has_env else new.get(env_path, "")
-            kept += [new[server], *body[:end], env, *body[end:]]
+            kept += [new[server], *settings, env, *comments]
         else:
             kept += [new.get(path, ""), *filter(is_comment_or_blank, items)]
     return "".join(kept)

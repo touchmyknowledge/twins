@@ -107,16 +107,23 @@ def handlers(home, cwd, event_name, payload, problems):
                 yield command, handler.get("timeout", 60)
 
 
+def get_hook_name(command):
+    """The script of a hook; the command itself can hold a secret and does not go into a message."""
+    match = re.search(r"([A-Za-z0-9_.-]+\.(?:py|sh|js|cjs|mjs|ts|rb))\b", command)
+    return match.group(1) if match else "inline hook"
+
+
 def call_hook(command, payload, timeout):
+    name = get_hook_name(command)
     try:
         result = subprocess.run(["/bin/bash", "-c", command], input=json.dumps(payload),
             cwd=payload.get("cwd") or None, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return {"context": f"Codex hook did not run ({type(error).__name__}): {command}"}
+        return {"context": f"Codex hook did not run ({type(error).__name__}): {name}"}
     if result.returncode == 2:
-        return {"deny": result.stderr.strip() or result.stdout.strip() or f"Codex hook refused: {command}"}
+        return {"deny": result.stderr.strip() or result.stdout.strip() or f"Codex hook refused: {name}"}
     if result.returncode != 0:
-        return {"context": f"Codex hook exited with code {result.returncode}: {command}"}
+        return {"context": f"Codex hook exited with code {result.returncode}: {name}"}
     try:
         output = json.loads(result.stdout or "{}")
     except ValueError:
@@ -126,7 +133,7 @@ def call_hook(command, payload, timeout):
     specific = output.get("hookSpecificOutput") or {}
     if not isinstance(specific, dict):
         specific = {}
-    reason = specific.get("permissionDecisionReason") or output.get("reason") or f"Codex hook refused: {command}"
+    reason = specific.get("permissionDecisionReason") or output.get("reason") or f"Codex hook refused: {name}"
     if specific.get("permissionDecision") == "deny" or output.get("decision") == "block":
         return {"deny": reason}
     if specific.get("permissionDecision") == "ask":

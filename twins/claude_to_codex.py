@@ -1,5 +1,6 @@
 """Direction 1: Codex reads the live Claude Code setup."""
 
+import re
 import tomllib
 
 from twins import access, mcp
@@ -8,6 +9,7 @@ from twins.plan import FALLBACK, MARKER, RUNTIME, Plan, codex_home, load_runtime
 from twins.unmerge import get_server_digest
 from twins.skills import codex_adapter, command_adapter, get_policy_path, is_adapter, plan_codex_adapter, plan_exclude
 
+PATH_TOOLS = ("Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "WebFetch")
 RUNTIME_FILES = ("bridge.py", "shared.py", "workflow.mjs", "INSTRUCTIONS.md")
 
 
@@ -240,6 +242,17 @@ def plan_hooks(plan, path, script):
     plan.note("Codex may ask you to review the new hooks; Twins does not change hook trust.")
 
 
+def get_rule_shown(rule):
+    """A permission rule without the text of its command, which can hold a secret."""
+    if not isinstance(rule, str):
+        return type(rule).__name__
+    tool, bracket, text = rule.partition("(")
+    if not bracket or tool in PATH_TOOLS:
+        return rule
+    program = re.match(r"[A-Za-z0-9_.-]+(?=[ :])", text) if tool == "Bash" else None
+    return f"{tool}({program[0]} …)" if program else f"{tool}(…)"
+
+
 def report_permissions(plan, claude, project):
     files = [claude / "settings.json"]
     if project is not None:
@@ -249,4 +262,4 @@ def report_permissions(plan, claude, project):
         for key, value in permissions.items():
             rules = value if isinstance(value, list) else [value]
             for rule in rules:
-                plan.skip(f"{path} permissions.{key}: {rule}", "not migrated")
+                plan.skip(f"{path} permissions.{key}: {get_rule_shown(rule)}", "not migrated")

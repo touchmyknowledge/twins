@@ -74,7 +74,7 @@ class ClaudeToCodexTests(HomeTestCase):
         # Assert
         items = [item for item, _ in report["not_migrated"]]
         self.assertIn(f"{settings} permissions.deny: Read(./.env)", items)
-        self.assertIn(f"{settings} permissions.allow: Bash(ls:*)", items)
+        self.assertIn(f"{settings} permissions.allow: Bash(ls …)", items)
         self.assertIn("MCP server docs: headers", items)
 
     def test_second_apply_writes_nothing(self):

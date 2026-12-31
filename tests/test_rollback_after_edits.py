@@ -249,7 +249,7 @@ class RollbackAfterEditsTests(HomeTestCase):
         files["codex-to-claude"].write_text(files["codex-to-claude"].read_text() + "\n")
         files["claude-to-codex"].write_text(files["claude-to-codex"].read_text() + "# mine\n")
         for manifest in (self.home / ".twins/backups").glob("*/manifest.json"):
-            self.edit_json(manifest, lambda data: [entry.pop("servers", None) for entry in data["entries"]])
+            self.edit_json(manifest, lambda data: [entry.pop("written", None) for entry in data["entries"]])
         for direction in ("codex-to-claude", "claude-to-codex"):
             with self.subTest(direction):
                 # Act
@@ -301,6 +301,28 @@ class RollbackAfterEditsTests(HomeTestCase):
             data["hooks"]["Stop"][0]["hooks"][0]["command"] += "; echo mine"
 
         self.edit_json(settings, change)
+
+        # Act
+        code, result = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.get_commands(settings)), 1)
+        self.assertTrue(self.get_commands(settings)[0].endswith("; echo mine"))
+        self.assertTrue(bridge.is_file())
+        self.assertIn(str(settings), result["kept"])
+
+    def test_a_backup_of_an_older_twins_leaves_an_edited_handler_and_its_bridge(self):
+        # Arrange
+        settings, bridge = (self.home / name for name in BRIDGES["claude-to-codex"])
+        self.migrate("claude-to-codex")
+
+        def change(data):
+            data["hooks"]["Stop"][0]["hooks"][0]["command"] += "; echo mine"
+
+        self.edit_json(settings, change)
+        for manifest in (self.home / ".twins/backups").glob("*/manifest.json"):
+            self.edit_json(manifest, lambda data: [entry.pop("written", None) for entry in data["entries"]])
 
         # Act
         code, result = self.twins("rollback")
@@ -372,3 +394,152 @@ class RollbackAfterEditsTests(HomeTestCase):
         # Assert
         self.assertEqual(code, 1)
         self.assertEqual(tomllib.loads(config.read_text())["mcp_servers"]["db"]["tools"], dict(read=dict(output_token_limit=5)))
+
+    def set_rules(self, **rules):
+        write(self.home / ".claude/settings.json", json.dumps(dict(permissions=rules)))
+
+    def test_every_change_of_an_apply_goes_back_in_an_edited_config(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        servers = {name: dict(command=name) for name in ("limited", "changed", "gone", "same")}
+        self.write_servers(**servers)
+        approval = '[mcp_servers.gone.tools.read]\napproval_mode = "approve"\n'
+        text = config.read_text().replace('command = "changed"\n', 'command = "changed"\n# a note\n') + approval
+        config.write_text(text)
+        before = tomllib.loads(text)
+        self.set_rules(deny=["mcp__limited__write"])
+        servers.pop("gone")
+        self.write_servers(**dict(servers, changed=dict(command="other"), new=dict(command="new")))
+        config.write_text('model = "mine"\n' + config.read_text())
+
+        # Act
+        code, result = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, result)
+        after = config.read_text()
+        self.assertEqual(tomllib.loads(after), dict(before, model="mine"))
+        self.assertEqual(after.count("# a note"), 1)
+        for name in ("limited", "changed", "gone", "same"):
+            self.assertEqual(after.count(f'# twins-managed mcp_servers "{name}"\n'), 1)
+
+    def test_a_server_the_user_touched_after_the_apply_stays_and_is_reported(self):
+        cases = {
+            "limited": 'disabled_tools = ["write", "mine"]',
+            "changed": 'command = "by-user"',
+        }
+        for name, line in cases.items():
+            with self.subTest(name):
+                # Arrange
+                self.tearDown()
+                self.setUp()
+                config = self.home / ".codex/config.toml"
+                self.write_servers(limited=dict(command="limited"), changed=dict(command="changed"))
+                self.set_rules(deny=["mcp__limited__write"])
+                self.write_servers(limited=dict(command="limited"), changed=dict(command="other"))
+                old = 'disabled_tools = ["write"]' if name == "limited" else 'command = "other"'
+                config.write_text(config.read_text().replace(old, line))
+
+                # Act
+                code, result = self.twins("rollback")
+
+                # Assert
+                self.assertEqual(code, 1)
+                self.assertIn(str(config), result["kept"])
+                self.assertIn(line, config.read_text())
+
+    def test_a_file_that_holds_the_applied_text_again_is_rolled_back_again(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="d"))
+        migrated = config.read_text()
+        _, first = self.twins("rollback")
+        write(config, migrated)
+
+        # Act
+        _, result = self.twins(
+            "rollback",
+            "--backup",
+            first["backup"],
+        )
+
+        # Assert
+        self.assertIn(str(config), result["removed"])
+        self.assertFalse(config.exists())
+
+    def test_the_old_connection_comes_back_with_all_its_settings(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(web=dict(type="http", url="https://a.invalid"))
+        own = 'tools.read.approval_mode = "prompt"\n[mcp_servers.web.http_headers]\nKey = "v"\n'
+        config.write_text(config.read_text() + own)
+        before = tomllib.loads(config.read_text())
+        self.write_servers(web=dict(type="http", url="https://b.invalid"))
+        config.write_text('model = "mine"\n' + config.read_text())
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertEqual(tomllib.loads(config.read_text()), dict(before, model="mine"))
+
+    def test_a_handler_with_another_interpreter_is_of_the_user(self):
+        # Arrange
+        settings, bridge = (self.home / name for name in BRIDGES["claude-to-codex"])
+        self.migrate("claude-to-codex")
+
+        def change(data):
+            handler = data["hooks"]["Stop"][0]["hooks"][0]
+            handler["command"] = "/my/python " + handler["command"].split(" ", 1)[1]
+
+        self.edit_json(settings, change)
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertEqual([command.split(" ")[0] for command in self.get_commands(settings)], ["/my/python"])
+        self.assertTrue(bridge.is_file())
+
+    def test_the_setting_of_an_earlier_apply_stays(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.migrate("claude-to-codex")
+        config.write_text(config.read_text().rstrip("\n") + '\nmodel = "mine"\n')
+        self.write_servers(db=dict(command="d"))
+        config.write_text(config.read_text().replace('"mine"', '"other"'))
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertEqual(tomllib.loads(config.read_text()), dict(project_doc_fallback_filenames=["CLAUDE.md"], model="other"))
+
+    def test_a_limit_added_by_a_second_apply_stays_with_the_skill(self):
+        # Arrange
+        source = self.home / ".claude/skills/deploy/SKILL.md"
+        write(source, "---\nname: deploy\ndescription: Deploy\n---\nx\n")
+        self.migrate("claude-to-codex")
+        write(source, "---\nname: deploy\ndescription: Deploy\ndisable-model-invocation: true\n---\nx\n")
+        self.migrate("claude-to-codex")
+        adapter = self.home / ".agents/skills/deploy"
+
+        # Act
+        code, result = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertEqual(result["kept"], [str(adapter / "agents/openai.yaml")])
+        self.assertTrue((adapter / "SKILL.md").is_file())
+
+    def test_the_written_copy_is_closed_to_other_users(self):
+        # Act
+        self.write_servers(db=dict(command="d"))
+
+        # Assert
+        copies = list((self.home / ".twins/backups").rglob("*.written"))
+        self.assertEqual({path.stat().st_mode & 0o777 for path in copies}, {0o600})
+        self.assertEqual(len(copies), 2)

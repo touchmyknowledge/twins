@@ -48,11 +48,14 @@ def with_bridge(settings, script, context_limits):
     return result
 
 
-def foreign_commands(settings, is_bridge):
+def find_commands(settings):
     return [
         handler.get("command", "")
         for groups in settings.get("hooks", {}).values()
         for group in groups
         for handler in group.get("hooks", [])
-        if not is_bridge(handler.get("command", ""))
     ]
+
+
+def foreign_commands(settings, is_bridge):
+    return [command for command in find_commands(settings) if not is_bridge(command)]

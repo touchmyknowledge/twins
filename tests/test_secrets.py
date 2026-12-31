@@ -107,7 +107,7 @@ class SecretTests(HomeTestCase):
         for direction, (settings, bridge) in bridges.items():
             with self.subTest(direction):
                 # Arrange
-                handler = dict(type="command", command=f"KEY={SECRET}.sh bash {script} https://x.invalid/{SECRET}.sh")
+                handler = dict(type="command", command=f"KEY=/x/{SECRET}.sh bash {script} https://x.invalid/{SECRET}.sh")
                 write(self.home / settings, json.dumps(dict(hooks=dict(PreToolUse=[dict(hooks=[handler])]))))
                 self.twins(
                     "migrate",
@@ -121,3 +121,40 @@ class SecretTests(HomeTestCase):
                 # Assert
                 self.assertIn("guard.sh exited with code 3" if "codex" == direction[-5:] else "code 3: guard.sh", output)
                 self.assertNotIn(SECRET, output)
+
+    def test_a_script_inside_a_compound_command_names_the_hook(self):
+        script = write(self.home / "guard.sh", "exit 3\n")
+        write(self.home / ".codex/config.toml", "")
+        commands = (
+            f"bash {script}; exit 3",
+            f"bash -c 'KEY={SECRET} bash {script}; exit 3'",
+            f"bash -c 'echo {SECRET} >/dev/null && bash {script}'",
+        )
+        bridges = {
+            "codex-to-claude": (".codex/hooks.json", ".claude/twins/reverse_bridge.py"),
+            "claude-to-codex": (".claude/settings.json", ".codex/twins/bridge.py"),
+        }
+        event = dict(
+            session_id="s",
+            cwd=str(self.home),
+            tool_name="Bash",
+            tool_input=dict(command="ls"),
+        )
+        for direction, (settings, bridge) in bridges.items():
+            for command in commands:
+                with self.subTest(f"{direction} {command.replace(SECRET, '')}"):
+                    # Arrange
+                    handler = dict(type="command", command=command)
+                    write(self.home / settings, json.dumps(dict(hooks=dict(PreToolUse=[dict(hooks=[handler])]))))
+                    self.twins(
+                        "migrate",
+                        direction,
+                        "--apply",
+                    )
+
+                    # Act
+                    output = json.dumps(self.run_hook(self.home / bridge, "PreToolUse", event))
+
+                    # Assert
+                    self.assertIn("guard.sh", output)
+                    self.assertNotIn(SECRET, output)

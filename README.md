@@ -60,7 +60,7 @@ A skill added later gets an adapter on the next `--apply`.
   - when it can no longer be converted, its earlier entry stays, with a note in the report;
   - when it is gone from Claude, all its tables are removed, with a note in the report.
 - Codex asks before every tool of a migrated MCP server (`default_tools_approval_mode = "prompt"`), as Claude does,
-  unless an `allow` rule of Claude covers the whole server or you chose another mode in Codex. With
+  unless an `allow` rule of Claude names the whole server or you chose another mode in Codex. With
   `approval_policy = "never"` Codex refuses such a call instead.
 - Limits of Claude on an MCP server go with it. A denied tool becomes `disabled_tools`; an `ask` rule makes Codex
   ask for every tool of the server, except those you approved in Codex; the report names them. A server that Claude denies, or whose deny rule Codex cannot express, is not
@@ -86,8 +86,8 @@ A skill added later gets an adapter on the next `--apply`.
 - `rollback` restores a file only if it still holds exactly what Twins wrote.
   In a settings file you changed after the apply (`config.toml`, `hooks.json`, `settings.json`, `.claude.json`)
   it takes out only what Twins added; the text before that is saved in the backup folder.
-  An MCP server that you changed stays, and the file is listed as kept too. A server that the apply only
-  changed goes back to its earlier entry.
+  An MCP server that you changed stays, and the file is listed as kept too. A server that the apply changed or
+  removed goes back to its earlier entry. For this the backup folder also holds these files as Twins wrote them.
   Any other changed file is kept and listed, and the exit code is 1. A bridge stays while a kept file names it,
   and the limit of a skill stays with an adapter you changed.
   The backup is still marked done, so the next `twins rollback` goes to the older apply;

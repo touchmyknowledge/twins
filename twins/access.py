@@ -11,6 +11,10 @@ def get_list(settings, key):
     value = settings.get(key, [])
     if not isinstance(value, list):
         raise ValueError(f"{key} in the Claude settings is {type(value).__name__}, not a list")
+    kind = dict if key.endswith("McpServers") else str
+    wrong = [index for index, item in enumerate(value) if not isinstance(item, kind)]
+    if wrong:
+        raise ValueError(f"{key} in the Claude settings: items {wrong} are not of type {kind.__name__}")
     return value
 
 
@@ -26,11 +30,13 @@ def matches_glob(text, pattern):
     return re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), text, re.S) is not None
 
 
+def get_rule_prefix(name):
+    return "mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
 def get_tool_pattern(rule, name):
     """What `rule` says about the server `name`: "*" for all of it, a tool or a pattern, None for nothing."""
-    if not isinstance(rule, str):
-        return None
-    server = "mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", name)
+    server = get_rule_prefix(name)
     if matches_glob(server, rule):
         return "*"
     for end in range(len(rule), 0, -1):
@@ -62,15 +68,11 @@ def matches_entry(entry, name, server):
     return isinstance(server.get("url"), str) and matches_url(server["url"], str(entry.get("serverUrl")))
 
 
-def find_entries(settings, key):
-    return [entry for entry in get_list(settings, key) if isinstance(entry, dict)]
-
-
 def is_allowed(settings, name, server):
     """Claude goes by the command or the address, not by the name, once the allowlist has such an item."""
     if "allowedMcpServers" not in settings:
         return True
-    entries = find_entries(settings, "allowedMcpServers")
+    entries = get_list(settings, "allowedMcpServers")
     kind = "serverCommand" if "command" in server else "serverUrl"
     entries = [entry for entry in entries if kind in entry] or [entry for entry in entries if "serverName" in entry]
     return any(matches_entry(entry, name, server) for entry in entries)
@@ -78,7 +80,7 @@ def is_allowed(settings, name, server):
 
 def find_refusal(settings, name, server):
     """Why this server must not reach Codex, or None."""
-    if any(matches_entry(entry, name, server) for entry in find_entries(settings, "deniedMcpServers")):
+    if any(matches_entry(entry, name, server) for entry in get_list(settings, "deniedMcpServers")):
         return "deniedMcpServers of Claude blocks it"
     if not is_allowed(settings, name, server):
         return "it is not in allowedMcpServers of Claude"
@@ -102,10 +104,16 @@ def get_limits(settings, name, current):
     return limits
 
 
+def is_allowed_as_a_whole(settings, name):
+    """Claude takes a pattern in an allow rule only after the literal name of the server."""
+    server = get_rule_prefix(name)
+    return any(rule in (server, server + "__*") for rule in get_list(get_permissions(settings), "allow"))
+
+
 def get_limits_to_write(settings, name, current):
     """As `get_limits`; a tool without a rule asks in Claude, so it asks in Codex unless Claude allows the whole server."""
     limits = get_limits(settings, name, current)
-    if "*" not in find_patterns(get_permissions(settings), "allow", name):
+    if not is_allowed_as_a_whole(settings, name):
         limits.setdefault("default_tools_approval_mode", PROMPT)
     return limits
 

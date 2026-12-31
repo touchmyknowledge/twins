@@ -9,7 +9,7 @@ import secrets
 import shutil
 
 from twins.plan import TWINS_BRIDGES, Link, state_of
-from twins.unmerge import create_clean_text
+from twins.unmerge import HOOK_FILES, SERVER_FILES, create_clean_text
 
 BACKUPS = Path(".twins/backups")
 DONE = "rolled-back.json"
@@ -144,8 +144,13 @@ def write_all(plan, directory, stamp):
             saved = directory / f"{index:04d}"
             shutil.copy2(path, saved)
             entry["backup"] = str(saved)
-        if path in plan.added_servers:
-            entry["servers"] = plan.added_servers[path]
+        if path.name in (*HOOK_FILES, *SERVER_FILES):
+            entry["written"] = str(directory / f"{index:04d}.written")
+            write_new(
+                Path(entry["written"]),
+                content.encode(),
+                PRIVATE,
+            )
         manifest["entries"].append(entry)
         store.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,13 +195,15 @@ def clean_changed(path, entry, directory):
     try:
         current = data.decode()
         original = Path(entry["backup"]).read_text() if "backup" in entry else ""
+        written = Path(entry["written"]).read_text() if "written" in entry else None
     except UnicodeDecodeError:
         return ["kept"]
     line_end = "\r\n" if "\r\n" in current else "\n"
     current = current.replace("\r\n", "\n")
     text, has_leftovers = create_clean_text(
-        entry,
+        path.name,
         original,
+        written,
         current,
     )
     if text == current:
@@ -225,9 +232,9 @@ def is_bridge_in_use(path, kept):
     return path.parent.name == "twins" and any(bridge in text for bridge in bridges for text in texts)
 
 
-def is_policy_in_use(path, kept):
-    """True for the limit of a skill whose adapter the user changed, so that the skill stays without it."""
-    return path.name == "openai.yaml" and str(path.parent.parent / "SKILL.md") in kept
+def is_policy_in_use(path):
+    """True for the limit of a skill that stays: its adapter is of an earlier apply or the user changed it."""
+    return path.name == "openai.yaml" and (path.parent.parent / "SKILL.md").exists()
 
 
 def find_done(directory):
@@ -249,14 +256,17 @@ def rollback(home, backup=None):
     for entry in reversed(manifest["entries"]):
         path = Path(entry["path"])
         current = state_of(path)
-        if current == original_state(entry) or str(path) in done:
+        if current == original_state(entry):
+            result["already"].append(str(path))
+            continue
+        if current != written_state(entry) and str(path) in done:
             result["already"].append(str(path))
             continue
         if current != written_state(entry):
             for key in clean_changed(path, entry, directory):
                 result[key].append(str(path))
             continue
-        if entry["created"] and (is_bridge_in_use(path, result["kept"]) or is_policy_in_use(path, result["kept"])):
+        if entry["created"] and (is_bridge_in_use(path, result["kept"]) or is_policy_in_use(path)):
             result["kept"].append(str(path))
             continue
         if entry["created"]:

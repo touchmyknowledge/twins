@@ -74,7 +74,6 @@ class Plan:
         self.notes = []
         self.infrastructure = set()
         self.private = set()
-        self.added_servers = {}
 
     def current_text(self, path):
         if path in self.writes:
@@ -89,7 +88,7 @@ class Plan:
                       f"To close it: chmod 600 {path}")
 
     def is_planned(self, path):
-        return path in self.writes
+        return path in self.writes or path in self.in_place
 
     def write(self, path, content):
         """Plan a text write unless the file already holds the text; never write through a link."""

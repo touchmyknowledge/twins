@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the user's Claude Code hooks for native Codex hook events (installed by Twins)."""
 
+import contextlib
 import fcntl
 import fnmatch
 import hashlib
@@ -16,6 +17,7 @@ from shared import memory_folders, plugin_root, trusted_project
 
 HERE = Path(__file__).resolve().parent
 SESSION_START_LIMIT = 40000
+NOTED = "noted reads"
 BLOCK_EVENTS = {"UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop"}
 
 
@@ -162,7 +164,7 @@ def create_env(event, plugin):
     return env
 
 
-def translated_events(event, event_name):
+def translated_events(event, event_name, noted_skills=()):
     tool = event.get("tool_name", "").split(".")[-1]
     if tool == "apply_patch":
         return file_events(event)
@@ -181,7 +183,7 @@ def translated_events(event, event_name):
     payload["tool_input"] = inp
     result = [payload]
     if event_name == "PostToolUse" and tool == "Bash":
-        for name in read_skills(event):
+        for name in dict.fromkeys([*read_skills(event), *noted_skills]):
             result.append(dict(event, tool_name="Skill", tool_input={"skill": name}))
     return result
 
@@ -257,33 +259,45 @@ def find_rule_reads(home, event):
     return read
 
 
-def is_only_reading(home, event):
-    """Every part of the command reads a rule or a skill, and nothing else runs or is written."""
-    inp = event.get("tool_input", {})
-    command = inp.get("command", "") if isinstance(inp, dict) else ""
-    parts = [part for part in re.split(r"&&|;|\n", command) if part.strip()]
-    if not parts or re.search(r"[|<>&`]|\$\(", "".join(parts)):
-        return False
-    events = [dict(event, tool_input={"command": part}) for part in parts]
-    return all(find_rule_reads(home, part) or read_skills(part) for part in events)
-
-
-def record_rule_reads(home, event):
-    response = event.get("tool_response")
-    if isinstance(response, dict) and response.get("exit_code", 0) != 0:
-        return
-    read = find_rule_reads(home, event)
-    if not read:
-        return
+def change_state(home, event, change):
     state = state_file(home, event)
     state.parent.mkdir(parents=True, exist_ok=True)
     with state.open("a+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         data = read_state(handle)
-        data.update(read)
+        result = change(data)
         handle.seek(0)
         handle.truncate()
         json.dump(data, handle)
+    return result
+
+
+def note_reads_before_a_rewrite(home, event):
+    """Keep what the original command reads: after the call Codex can show only the command of the hook.
+
+    The command itself stays out of the state file, because it can hold a secret.
+    """
+    with contextlib.suppress(OSError, ValueError):
+        rules, skills = find_rule_reads(home, event), read_skills(event)
+        if (rules or skills) and event.get("tool_use_id"):
+            noted = {"rules": rules, "skills": skills}
+            change_state(home, event, lambda data: data.setdefault(NOTED, {}).update({event["tool_use_id"]: noted}))
+
+
+def take_noted_reads(home, event):
+    nothing = {"rules": {}, "skills": []}
+    if not state_file(home, event).exists():
+        return nothing
+    return change_state(home, event, lambda data: data.get(NOTED, {}).pop(event.get("tool_use_id"), nothing))
+
+
+def record_rule_reads(home, event, noted):
+    response = event.get("tool_response")
+    if isinstance(response, dict) and response.get("exit_code", 0) != 0:
+        return
+    read = {**noted, **find_rule_reads(home, event)}
+    if read:
+        change_state(home, event, lambda data: data.update(read))
 
 
 def start_context(home, event):
@@ -328,9 +342,11 @@ def dispatch(home, event_name, event):
         if missing:
             return {"hookSpecificOutput": {"hookEventName": event_name, "permissionDecision": "deny",
                 "permissionDecisionReason": missing + "\nThen repeat the patch. Read the rules with cat."}}
+    noted = {"skills": []}
     if event_name == "PostToolUse" and event.get("tool_name") == "Bash":
-        record_rule_reads(home, native)
-    variants = translated_events(event, event_name) if event_name in ("PreToolUse", "PostToolUse") else [event]
+        noted = take_noted_reads(home, native)
+        record_rule_reads(home, native, noted["rules"])
+    variants = translated_events(event, event_name, noted["skills"]) if event_name in ("PreToolUse", "PostToolUse") else [event]
     problems = []
     jobs = [
         (handler, payload, create_env(event, plugin))
@@ -362,9 +378,8 @@ def dispatch(home, event_name, event):
     specific = {"hookEventName": event_name}
     if contexts:
         specific["additionalContext"] = "\n\n".join(contexts)
-    # Another command would hide the read: the rule or the skill would count as not read.
-    if (updated and event_name == "PreToolUse" and event.get("tool_name") == "Bash"
-            and not is_only_reading(home, native)):
+    if updated and event_name == "PreToolUse" and event.get("tool_name") == "Bash":
+        note_reads_before_a_rewrite(home, native)
         specific.update(permissionDecision="allow", updatedInput=updated)
     answer = {"hookSpecificOutput": specific} if len(specific) > 1 and event_name != "PreCompact" else {}
     return dict(answer, **{"continue": False, "stopReason": "\n\n".join(stops)}) if stops else answer

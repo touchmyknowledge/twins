@@ -334,10 +334,51 @@ class ForwardBridgeTests(HomeTestCase):
         self.assertLessEqual(len(context.encode()), CONTEXT_LIMITS["SessionStart"] * 4)
         self.assertIn("from the hook", context)
         self.assertIn("use `apply_patch`", context)
-        self.assertIn("rule 199\n", context)
+        self.assertGreater(len(context.encode()), CONTEXT_LIMITS["SessionStart"] * 4 * 0.95)
         listed = context.split("Read these Claude rules in full:\n", 1)[1]
         self.assertIn(str(rules[-1].resolve()), listed)
         self.assertNotIn("rule 299\n", context)
+
+
+    def test_a_start_forgets_the_reads_before_the_hooks_run(self):
+        # Arrange
+        state = write(self.home / ".twins/state/s1.json", '{"/rule.md": "hash"}')
+        self.add_hook("SessionStart", f"cat >/dev/null; cp {state} {self.home / 'state-in-hook'}")
+        self.save()
+
+        # Act
+        self.run_hook(BRIDGE, "SessionStart", self.event())
+
+        # Assert
+        self.assertEqual((self.home / "state-in-hook").read_text(), "{}")
+
+    def test_the_same_text_of_two_hooks_takes_its_place_once(self):
+        # Arrange
+        for name in ("one", "two"):
+            self.add_hook("SessionStart", f"cat >/dev/null; : {name}; printf 'h%.0s' $(seq 70000)")
+        self.save()
+        write(self.home / ".claude/rules/r.md", "rule in full\n" + "x" * 25000)
+
+        # Act
+        verdict = self.run_hook(BRIDGE, "SessionStart", self.event())
+
+        # Assert
+        self.assertIn("rule in full", verdict["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_broken_rule_that_a_hook_adds_does_not_lose_the_stop_of_another_hook(self):
+        # Arrange
+        rules = self.home / ".claude/rules"
+        rules.mkdir(parents=True)
+        self.add_hook("SessionStart", f"cat >/dev/null; printf '\\377' > {rules / 'broken.md'}; "
+                      + """echo '{"continue": false, "stopReason": "stop here"}'""")
+        self.save()
+
+        # Act
+        verdict = self.run_hook(BRIDGE, "SessionStart", self.event())
+
+        # Assert
+        self.assertTrue((rules / "broken.md").exists())
+        self.assertEqual((verdict["continue"], verdict["stopReason"]), (False, "stop here"))
 
 
 class ProjectRootsTests(HomeTestCase):

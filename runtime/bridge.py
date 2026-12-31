@@ -13,11 +13,9 @@ import shlex
 import sys
 
 from hook_runner import call_all, is_runnable
-from shared import memory_folders, plugin_root, trusted_project
+from shared import BYTES_PER_TOKEN, SESSION_START_TOKENS, memory_folders, plugin_root, trusted_project
 
 HERE = Path(__file__).resolve().parent
-# additionalContextLimit of SessionStart (twins/hooks.py) is in tokens, and Codex counts 4 bytes as one.
-SESSION_START_BYTES = 40000 * 4
 NOTED = "noted reads"
 FILE_ERRORS = (OSError, ValueError, RuntimeError)
 BLOCK_EVENTS = {"UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop"}
@@ -311,8 +309,8 @@ def get_size(texts):
     return sum(len(text.encode()) + 2 for text in texts)
 
 
-def start_context(home, event, room):
-    """Pack whole rules while they fit into `room` bytes; list the rest by path."""
+def read_start_texts(home, event):
+    """The rules by path and the other texts of Twins; the rules read before this start no longer count as read."""
     cwd = event.get("cwd", os.getcwd())
     state = state_file(home, event)
     if state.exists():
@@ -325,18 +323,22 @@ def start_context(home, event, room):
     if memories:
         fixed.append("Claude project memory shared with Codex: " + "\n".join(map(str, memories))
             + ". Read MEMORY.md there and re-check changeable facts before acting on them.")
-    rules = rule_paths(home, cwd)
+    rules = {str(path): f"Claude rules from {path}:\n{path.read_text()}" for path in rule_paths(home, cwd)}
+    return rules, fixed
+
+
+def pack_start_texts(rules, fixed, hook_texts):
+    """Pack whole rules while they fit into the limit beside the texts of the hooks; list the rest by path."""
     overflow_header = "Read these Claude rules in full:\n"
-    total = get_size(fixed) + get_size([overflow_header, *map(str, rules)])
+    total = get_size([*fixed, *hook_texts, overflow_header, *rules])
     packed, overflow = [], []
-    for path in rules:
-        text = f"Claude rules from {path}:\n{path.read_text()}"
-        with_rule = total + get_size([text]) - get_size([str(path)])
-        if with_rule <= room:
+    for path, text in rules.items():
+        with_rule = total + get_size([text]) - get_size([path])
+        if with_rule <= SESSION_START_TOKENS * BYTES_PER_TOKEN:
             packed.append(text)
             total = with_rule
         else:
-            overflow.append(str(path))
+            overflow.append(path)
     if overflow:
         packed.append(overflow_header + "\n".join(overflow))
     return packed + fixed
@@ -346,6 +348,8 @@ def dispatch(home, event_name, event):
     native = dict(event)
     event = dict(event, session_id="codex-" + safe_id(event.get("session_id")), hook_event_name=event_name)
     contexts, denials = [], []
+    if event_name == "SessionStart":
+        rules, fixed = read_start_texts(home, native)
     if event_name == "PreToolUse" and event.get("tool_name") == "apply_patch":
         missing = rule_context(home, native)
         if missing:
@@ -374,8 +378,8 @@ def dispatch(home, event_name, event):
         denials += [result[key] for key in ("deny", "ask") if result.get(key)]
         updated = result.get("updatedInput") or updated
     if event_name == "SessionStart":
-        taken = get_size(filter(None, [*contexts, *denials]))
-        contexts = start_context(home, native, SESSION_START_BYTES - taken) + contexts
+        hook_texts = dict.fromkeys(filter(None, [*contexts, *denials]))
+        contexts = pack_start_texts(rules, fixed, hook_texts) + contexts
     reason = "\n\n".join(denials)
     if stops and event_name in ("Stop", "SubagentStop"):
         return {"continue": False, "stopReason": "\n\n".join(stops)}

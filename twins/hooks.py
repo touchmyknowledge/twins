@@ -4,7 +4,7 @@ import copy
 import shlex
 import sys
 
-from twins.plan import read_json
+from twins.plan import load_runtime_shared, read_json
 
 OUTER_TIMEOUT = 620
 EVENTS = (
@@ -19,7 +19,7 @@ EVENTS = (
     ("PreCompact", OUTER_TIMEOUT),
 )
 CONTEXT_LIMITS = {
-    "SessionStart": 40000,
+    "SessionStart": load_runtime_shared().SESSION_START_TOKENS,
     "PreToolUse": 5000,
     "PostToolUse": 5000,
     "UserPromptSubmit": 5000,

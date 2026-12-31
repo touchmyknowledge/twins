@@ -133,7 +133,7 @@ Other limits:
 - Codex may ask you to review the new hooks. Twins does not change hook trust.
 - Project hooks of the other tool run only in projects that Codex trusts.
 - When a Claude hook rewrites a command that reads a rule or a `SKILL.md`, the bridge counts the file as read,
-  whatever the new command prints.
+  whatever the new command prints. When Codex does not give the exit code of a command, a failed read counts too.
 - A Codex hook that rewrites a command (`updatedInput`) is not applied in Claude.
 - Claude Code rewrites `~/.claude.json` often, so a rollback often meets a changed file:
   it will  take out only the servers that Twins added and that you did not change.

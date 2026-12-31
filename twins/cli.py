@@ -96,7 +96,9 @@ def run_rollback(args, home):
         if result["cleaned"]:
             print("Cleaned: you changed these files, so only the parts of Twins were taken out.")
         if result["kept"]:
-            print("Kept files changed after Twins wrote them; check them by hand.")
+            print("Kept: you changed these files, or a file that stays needs them. Check them by hand.")
+            for problem in result["problems"]:
+                print("  " + shorten(problem, home))
             print(f"This backup is now marked done; reach it again with: twins rollback --backup {result['backup']}")
     return 1 if result["kept"] else 0
 

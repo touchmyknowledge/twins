@@ -187,7 +187,7 @@ def latest_backup(home):
     return candidates[-1]
 
 
-def clean_changed(path, entry, directory):
+def clean_changed(path, entry, directory, problems):
     """Take the parts of Twins out of a file the user changed; return the lists of the report it belongs to."""
     if path.is_symlink() or not path.is_file():
         return ["kept"]
@@ -197,15 +197,20 @@ def clean_changed(path, entry, directory):
         original = Path(entry["backup"]).read_text() if "backup" in entry else ""
         written = Path(entry["written"]).read_text() if "written" in entry else None
     except UnicodeDecodeError:
+        problems.append(f"{path}: not UTF-8, so Twins could not look for its parts")
         return ["kept"]
     line_end = "\r\n" if "\r\n" in current else "\n"
     current = current.replace("\r\n", "\n")
-    text, has_leftovers = create_clean_text(
-        path.name,
-        original,
-        written,
-        current,
-    )
+    try:
+        text, has_leftovers = create_clean_text(
+            path.name,
+            original,
+            written,
+            current,
+        )
+    except (ValueError, AttributeError, TypeError, KeyError) as error:
+        problems.append(f"{path}: Twins could not take its parts out ({type(error).__name__})")
+        return ["kept"]
     if text == current:
         return ["kept"]
     write_new(
@@ -251,7 +256,7 @@ def rollback(home, backup=None):
     """Restore what Twins wrote; in a file changed since, remove only the parts of Twins or keep and report it."""
     directory = Path(backup) if backup else latest_backup(home)
     manifest = json.loads((directory / "manifest.json").read_text())
-    result = {"backup": str(directory), "restored": [], "removed": [], "cleaned": [], "kept": [], "already": []}
+    result = {"backup": str(directory), "restored": [], "removed": [], "cleaned": [], "kept": [], "already": [], "problems": []}
     done = find_done(directory)
     for entry in reversed(manifest["entries"]):
         path = Path(entry["path"])
@@ -263,7 +268,7 @@ def rollback(home, backup=None):
             result["already"].append(str(path))
             continue
         if current != written_state(entry):
-            for key in clean_changed(path, entry, directory):
+            for key in clean_changed(path, entry, directory, result["problems"]):
                 result[key].append(str(path))
             continue
         if entry["created"] and (is_bridge_in_use(path, result["kept"]) or is_policy_in_use(path)):

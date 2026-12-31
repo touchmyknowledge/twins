@@ -180,6 +180,7 @@ class ClaudeRestrictionTests(AccessTestCase):
 
     def test_a_malformed_limit_stops_the_run_instead_of_being_ignored(self):
         for settings in (dict(permissions=dict(deny="mcp__files")), dict(permissions=[]), dict(deniedMcpServers={}), dict(deniedMcpServers=["files"]),
+                         dict(deniedMcpServers=[dict(name="files")]), dict(deniedMcpServers=[dict(serverCommand="files")]),
                          dict(permissions=dict(ask=[7]))):
             with self.subTest(str(settings)):
                 # Arrange
@@ -649,3 +650,54 @@ class SkillInvocationTests(AccessTestCase):
         # Assert
         policy = self.home / ".agents/skills/release/agents/openai.yaml"
         self.assertIn(READ_ONLY_POLICY, policy.read_text())
+
+    def test_the_own_skill_of_the_user_keeps_its_policy_and_is_not_called_an_adapter(self):
+        adapter = self.home / ".agents/skills/deploy"
+        cases = {
+            "policy written by Twins": (True, ""),
+            "policy of the user": (False, "disable-model-invocation: true\n"),
+        }
+        for label, (is_of_twins, flag) in cases.items():
+            with self.subTest(label):
+                # Arrange
+                self.write_skill("disable-model-invocation: true\n")
+                self.get_report()
+                write(adapter / "SKILL.md", skill("deploy", "Mine"))
+                if not is_of_twins:
+                    write(adapter / "agents/openai.yaml", "interface: {}\n")
+                before = (adapter / "agents/openai.yaml").read_text()
+                self.write_skill(flag)
+
+                # Act
+                report = self.get_report()
+
+                # Assert
+                self.assertEqual((adapter / "agents/openai.yaml").read_text(), before)
+                self.assertFalse(any("by hand" in reason for _, reason in report["conflicts"]))
+
+    def test_managed_settings_are_named(self):
+        managed = write(self.home / "managed-settings.json", "{}")
+        for path, is_named in ((managed, True), (self.home / "none.json", False)):
+            with self.subTest(is_named):
+                # Arrange
+                self.write_claude()
+
+                # Act
+                with mock.patch("twins.codex_servers.MANAGED_SETTINGS", (path,)):
+                    report = self.get_report()
+
+                # Assert
+                self.assertEqual(any("managed settings" in note for note in report["notes"]), is_named)
+
+    def test_the_order_of_disabled_tools_does_not_matter(self):
+        # Arrange
+        self.write_claude(dict(deny=["mcp__files__a", "mcp__files__b"]))
+        self.get_report()
+        self.config.write_text(self.config.read_text().replace('["a", "b"]', '["b", "a"]'))
+
+        # Act
+        report = self.get_report()
+
+        # Assert
+        self.assertEqual(report["writes"], [])
+        self.assertFalse(any("stay in Codex" in note for note in report["notes"]))

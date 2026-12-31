@@ -72,6 +72,7 @@ A skill added later gets an adapter on the next `--apply`.
   migrated, and an earlier entry is removed. Limits that are in Codex already stay, and the report names those that no rule asks for.
   Twins never carries an `allow` rule. A tool whose real name has characters other than letters, digits, `_` and `-`
   is not recognised in a deny rule: Claude writes `_` for them.
+- Twins reads `~/.claude/settings.json` only. When Claude has managed settings, the report says to compare them by hand.
 - A server with `enabled_tools` or `disabled_tools` in Codex is not migrated to Claude.
 - A skill that only the user may start (`disable-model-invocation`, `allow_implicit_invocation: false`) keeps that limit.
 - When `~/.claude.json` is missing, `claude-to-codex` keeps every migrated server, and `codex-to-claude`

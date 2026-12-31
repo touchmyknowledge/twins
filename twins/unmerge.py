@@ -7,7 +7,7 @@ import tomllib
 
 from twins import mcp
 from twins.hooks import find_commands
-from twins.plan import FALLBACK, TWINS_BRIDGES, is_twins_bridge
+from twins.plan import FALLBACK, TWINS_BRIDGES, get_json_text, is_twins_bridge
 
 EMPTY = "{}"
 HOOK_FILES = ("hooks.json", "settings.json")
@@ -47,7 +47,7 @@ def create_hooks_without_bridge(original, written, current):
     if not hooks and "hooks" not in before:
         del now["hooks"]
 
-    return json.dumps(now, ensure_ascii=False, indent=2) + "\n"
+    return get_json_text(now)
 
 
 def get_comparable(server):
@@ -70,7 +70,8 @@ def find_changes(original, written, current):
         name for name in changed
         if get_comparable(current.get(name)) == get_comparable(written.get(name))
     ]
-    return untouched, len(untouched) < len(changed)
+    left = [name for name in changed if name not in untouched and (name in current or name in original)]
+    return untouched, bool(left)
 
 
 def get_settings_text(text, name, with_tools):
@@ -79,7 +80,7 @@ def get_settings_text(text, name, with_tools):
     for path, statements in mcp.find_regions(text):
         if path[:2] == ("mcp_servers", name) and (with_tools or path[2:3] != ("tools",)):
             items += [
-                item for item in statements
+                item.rstrip("\n") + "\n" for item in statements
                 if not mcp.is_comment_or_blank(item) and (with_tools or not mcp.is_tool_setting(item))
             ]
     return "".join(items)
@@ -134,6 +135,10 @@ def create_codex_config_without_twins(original, written, current):
     if fallback in written and fallback not in original:
         text = re.sub(re.escape(fallback) + r"\n\n?", "", text, count=1)
 
+    data = tomllib.loads(text)
+    if fallback in written and fallback not in original and "CLAUDE.md" in data.get("project_doc_fallback_filenames", []):
+        has_leftovers = True
+
     return text, has_leftovers
 
 
@@ -151,7 +156,7 @@ def create_state_without_servers(original, written, current):
     if not now["mcpServers"] and "mcpServers" not in before:
         del now["mcpServers"]
 
-    return json.dumps(now, ensure_ascii=False, indent=2) + "\n", has_leftovers
+    return get_json_text(now), has_leftovers
 
 
 def create_clean_text(name, original, written, current):
@@ -159,22 +164,19 @@ def create_clean_text(name, original, written, current):
 
     `written` is what the apply wrote; None for a backup of an older Twins, which cannot be told from the user's edits.
     """
-    try:
-        if name in HOOK_FILES:
-            text = create_hooks_without_bridge(
-                original,
-                written,
-                current,
-            )
-            return text, has_bridge(json.loads(text))
-        if name in SERVER_FILES and written is not None:
-            create = create_codex_config_without_twins if name == "config.toml" else create_state_without_servers
-            return create(
-                original,
-                written,
-                current,
-            )
-    except (ValueError, AttributeError, TypeError, KeyError):
-        return current, True
+    if name in HOOK_FILES:
+        text = create_hooks_without_bridge(
+            original,
+            written,
+            current,
+        )
+        return text, has_bridge(json.loads(text))
+    if name in SERVER_FILES and written is not None:
+        create = create_codex_config_without_twins if name == "config.toml" else create_state_without_servers
+        return create(
+            original,
+            written,
+            current,
+        )
 
     return current, True

@@ -163,3 +163,16 @@ class CodexToClaudeEnvTests(EnvTestCase):
         # Assert
         self.assertIsNone(self.get_claude_server())
         self.assertIn("env_vars", self.find_reason(report))
+
+    def test_a_placeholder_in_an_address_or_a_wrong_type_stops_the_server(self):
+        for line in ('url = "https://x.invalid/?k=${A}"', 'command = "d"\nenv_vars = "TOKEN"', 'command = "d"\nenv = "x"'):
+            with self.subTest(line):
+                # Arrange
+                write(self.config, f"[mcp_servers.db]\n{line}\n")
+
+                # Act
+                report = self.get_report("codex-to-claude", "--copy-env")
+
+                # Assert
+                self.assertIsNone(self.get_claude_server())
+                self.assertNotEqual(self.find_reason(report), "")

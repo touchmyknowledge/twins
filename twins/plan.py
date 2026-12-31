@@ -61,6 +61,16 @@ def read_json(path, default):
     return data
 
 
+def get_json_text(data):
+    """JSON as the user reads it; a text cut inside a character, which UTF-8 cannot hold, is escaped."""
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return json.dumps(data, indent=2) + "\n"
+    return text
+
+
 class Plan:
     def __init__(self, home, direction):
         self.home = home
@@ -112,7 +122,7 @@ class Plan:
         if path.is_file() and read_json(path, None) == data:
             self.in_place.add(path)
             return True
-        return self.write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return self.write(path, get_json_text(data))
 
     def link(self, path, target):
         if path.is_symlink() and os.readlink(path) == str(target):

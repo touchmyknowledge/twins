@@ -1,11 +1,23 @@
 """Plan the MCP servers of Claude for the Codex config, one server at a time."""
 
+from pathlib import Path
+
 from twins import access, mcp
 from twins.plan import read_json
 
 
+MANAGED_SETTINGS = (
+    Path("/Library/Application Support/ClaudeCode/managed-settings.json"),
+    Path("/etc/claude-code/managed-settings.json"),
+)
+
+
 def find_common(server):
     return mcp.without_empty_env({key: value for key, value in server.items() if key in mcp.COMMON})
+
+
+def find_variables(server):
+    return {*server.get("env", {}), *(str(name) for name in server.get("env_vars", []))}
 
 
 def has_limits(server, limits):
@@ -33,6 +45,9 @@ class CodexServers:
                 self.note(name, "its table does not follow its Twins tag; Twins takes the server as yours.")
         state = home / ".claude.json"
         source = read_json(state, None)
+        if any(path.exists() for path in MANAGED_SETTINGS):
+            self.plan.note("Claude has managed settings on this machine. Twins does not read them: compare their lists of MCP "
+                           "servers and their deny rules with Codex by hand.")
         if source is not None:
             self.migrate(source.get("mcpServers", {}), source.get("projects", {}))
         elif self.managed:
@@ -146,7 +161,7 @@ class CodexServers:
             return
         self.text = mcp.create_config_with_server(self.text, name, table)
         dropped = sorted(set(current) - mcp.COMMON - {"tools", *access.LIMIT_KEYS})
-        dropped += [f"env.{key}" for key in sorted(set(current.get("env", {})) - set(entry.get("env", {})))]
+        dropped += [f"env.{key}" for key in sorted(find_variables(current) - find_variables(entry))]
         if dropped:
             self.note(name, f"written from Claude again; no longer in Codex: {', '.join(dropped)}.")
 

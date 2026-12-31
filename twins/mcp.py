@@ -7,6 +7,7 @@ import tomllib
 from twins.access import LIMIT_KEYS
 
 COMMON = {"command", "args", "env", "env_vars", "url"}
+FILLED = "it has a ${...} that Codex takes literally and Claude would fill"
 PLACEHOLDER = re.compile(r"\$\{[^}]*\}")
 TAG = "# twins-managed mcp_servers "
 
@@ -74,12 +75,14 @@ def codex_to_claude(server):
     if "enabled_tools" in server or server.get("disabled_tools"):
         return None, ["Codex limits its tools and Claude has no such limit for one server; not migrated"]
     unknown = sorted(set(server) - COMMON - {"tools", "enabled", "disabled_tools"})
+    if not isinstance(server.get("env", {}), dict) or not isinstance(server.get("env_vars", []), list):
+        return None, ["env is not a table or env_vars is not a list"]
     if isinstance(server.get("command"), str):
         entry = {"type": "stdio", "command": server["command"]}
         entry.update({key: server[key] for key in ("args", "env") if key in server})
         texts = [entry["command"], entry.get("args"), *entry.get("env", {}).values()]
         if any(has_placeholder(text) for text in texts):
-            return None, ["it has a ${...} that Codex takes literally and Claude would fill"]
+            return None, [FILLED]
         names = server.get("env_vars", [])
         if not all(isinstance(name, str) for name in names):
             return None, ["env_vars with a source have no Claude equivalent"]
@@ -87,6 +90,8 @@ def codex_to_claude(server):
             entry["env"] = dict({name: f"${{{name}}}" for name in names}, **entry.get("env", {}))
         return without_empty_env(entry), unknown
     if isinstance(server.get("url"), str):
+        if has_placeholder(server["url"]):
+            return None, [FILLED]
         return {"type": "http", "url": server["url"]}, unknown
     return None, ["no command or url"]
 

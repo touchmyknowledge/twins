@@ -4,7 +4,8 @@ import tomllib
 
 from twins import mcp
 from twins.hooks import with_bridge
-from twins.plan import MARKER, RUNTIME, Plan, codex_home, load_runtime_shared, read_json
+from twins.plan import FALLBACK, MARKER, RUNTIME, Plan, codex_home, load_runtime_shared, read_json
+from twins.unmerge import get_server_digest
 from twins.skills import codex_adapter, command_adapter, is_adapter, plan_adapter, plan_exclude
 
 RUNTIME_FILES = ("bridge.py", "shared.py", "workflow.mjs", "INSTRUCTIONS.md")
@@ -49,7 +50,7 @@ def plan_config(plan, home, path):
         raise ValueError(f"{path} is not valid TOML: {error}") from error
     fallback = config.get("project_doc_fallback_filenames")
     if fallback is None:
-        text = f"# {MARKER}\nproject_doc_fallback_filenames = [\"CLAUDE.md\"]\n\n" + text
+        text = FALLBACK + text
     elif "CLAUDE.md" not in fallback:
         plan.conflict(path, "project_doc_fallback_filenames is set; add \"CLAUDE.md\" by hand")
     noted = len(plan.notes)
@@ -104,6 +105,7 @@ def plan_servers(plan, home, config, text):
             plan.skip(f"MCP server {name}", str(error))
             note_kept(plan, name, managed)
             continue
+        plan.added_servers.setdefault(codex_home(home) / "config.toml", {})[name] = get_server_digest(entry)
         if name in managed:
             text = mcp.create_config_with_server(text, name, table)
             dropped = sorted(set(existing[name]) - mcp.COMMON - {"tools"})

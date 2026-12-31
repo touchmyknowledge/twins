@@ -10,7 +10,9 @@ from pathlib import Path
 MARKER = "<!-- twins-managed -->"
 LEGACY_MARKER = "<!-- codex-claude-compat -->"
 RUNTIME = Path(__file__).resolve().parent.parent / "runtime"
-BRIDGE_PATHS = ("/twins/bridge.py", "/twins/reverse_bridge.py", "/claude-compat/")
+FALLBACK = f"# {MARKER}\nproject_doc_fallback_filenames = [\"CLAUDE.md\"]\n\n"
+TWINS_BRIDGES = ("/twins/bridge.py", "/twins/reverse_bridge.py")
+BRIDGE_PATHS = (*TWINS_BRIDGES, "/claude-compat/")
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,10 @@ def codex_home(home):
 
 def is_bridge_command(command):
     return any(part in command for part in BRIDGE_PATHS)
+
+
+def is_twins_bridge(command):
+    return any(part in command for part in TWINS_BRIDGES)
 
 
 def load_runtime_shared():
@@ -68,6 +74,7 @@ class Plan:
         self.notes = []
         self.infrastructure = set()
         self.private = set()
+        self.added_servers = {}
 
     def current_text(self, path):
         if path in self.writes:

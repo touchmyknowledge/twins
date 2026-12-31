@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import tomllib
 
 from helpers import HomeTestCase, build_claude, snapshot, write
 
@@ -52,7 +53,10 @@ class RollbackTests(HomeTestCase):
         # Assert
         self.assertEqual(code, 1)
         self.assertEqual(result["kept"], [str(config)])
-        self.assertEqual(config.read_text(), edited)
+        self.assertEqual(result["cleaned"], [str(config)])
+        servers = tomllib.loads(config.read_text())["mcp_servers"]
+        self.assertEqual(" ".join(servers), "docs")
+        self.assertEqual(servers["docs"]["model_reasoning_effort"], "high")
         after = snapshot(self.home)
         after.pop(".codex/config.toml")
         before.pop(".codex/config.toml")

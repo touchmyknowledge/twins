@@ -8,7 +8,8 @@ from pathlib import Path
 import secrets
 import shutil
 
-from twins.plan import Link, state_of
+from twins.plan import TWINS_BRIDGES, Link, is_twins_bridge, state_of
+from twins.unmerge import clean
 
 BACKUPS = Path(".twins/backups")
 DONE = "rolled-back.json"
@@ -143,6 +144,8 @@ def write_all(plan, directory, stamp):
             saved = directory / f"{index:04d}"
             shutil.copy2(path, saved)
             entry["backup"] = str(saved)
+        if path in plan.added_servers:
+            entry["servers"] = plan.added_servers[path]
         manifest["entries"].append(entry)
         store.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,11 +182,48 @@ def latest_backup(home):
     return candidates[-1]
 
 
+def clean_changed(path, entry, directory):
+    """Take the parts of Twins out of a file the user changed; return the lists of the report it belongs to."""
+    if path.is_symlink() or not path.is_file():
+        return ["kept"]
+    current = path.read_text()
+    original = Path(entry["backup"]).read_text() if "backup" in entry else ""
+    text, has_leftovers = clean(
+        entry,
+        original,
+        current,
+    )
+    if text == current:
+        return ["kept"]
+    write_new(
+        directory / f"{secrets.token_hex(8)}.before-rollback",
+        current.encode(),
+        PRIVATE,
+    )
+    if path.read_text() != current:
+        raise RuntimeError(f"{path} changed during the rollback")
+    replace_with(
+        path,
+        text,
+        path,
+        False,
+    )
+    return ["cleaned", "kept"] if has_leftovers else ["cleaned"]
+
+
+def is_bridge_in_use(path, kept):
+    """True when `path` is a bridge, or a file beside it, that a settings file left as it is still names."""
+    if not str(path).endswith(TWINS_BRIDGES) and path.parent.name != "twins":
+        return False
+    files = [Path(item) for item in kept]
+    return any(item.is_file() and is_twins_bridge(item.read_text(errors="replace")) for item in files)
+
+
 def rollback(home, backup=None):
-    """Restore what Twins wrote; keep and report every file changed since."""
+    """Restore what Twins wrote; in a file changed since, remove only the parts of Twins or keep and report it."""
     directory = Path(backup) if backup else latest_backup(home)
     manifest = json.loads((directory / "manifest.json").read_text())
-    result = {"backup": str(directory), "restored": [], "removed": [], "kept": [], "already": []}
+    result = {"backup": str(directory), "restored": [], "removed": [], "cleaned": [], "kept": [], "already": []}
     for entry in reversed(manifest["entries"]):
         path = Path(entry["path"])
         current = state_of(path)
@@ -191,6 +231,10 @@ def rollback(home, backup=None):
             result["already"].append(str(path))
             continue
         if current != written_state(entry):
+            for key in clean_changed(path, entry, directory):
+                result[key].append(str(path))
+            continue
+        if entry["created"] and is_bridge_in_use(path, result["kept"]):
             result["kept"].append(str(path))
             continue
         if entry["created"]:

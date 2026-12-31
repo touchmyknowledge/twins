@@ -89,9 +89,11 @@ def run_rollback(args, home):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print("Rolled back " + shorten(result["backup"], home))
-        for key in ("restored", "removed", "already", "kept"):
+        for key in ("restored", "removed", "cleaned", "already", "kept"):
             for path in result[key]:
                 print(f"  {key:8} {shorten(path, home)}")
+        if result["cleaned"]:
+            print("Cleaned: you changed these files, so only the parts of Twins were taken out.")
         if result["kept"]:
             print("Kept files changed after Twins wrote them; check them by hand.")
             print(f"This backup is now marked done; reach it again with: twins rollback --backup {result['backup']}")

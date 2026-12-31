@@ -65,6 +65,8 @@ A skill added later gets an adapter on the next `--apply`.
 - A skill that only the user may start (`disable-model-invocation`, `allow_implicit_invocation: false`) keeps that limit.
 - When `~/.claude.json` is missing, `claude-to-codex` keeps every migrated server, and `codex-to-claude`
   migrates no MCP server if some of them came from Claude.
+- The report shows a `Bash` permission rule by its program only, and a bridge names a failed hook by its
+  script, because a command can hold a secret.
 - The report never shows an unsupported value inside MCP `args` or `env`, because it can be
   a secret; it names the place and the type instead.
 - Temporary files get a random name. Twins never removes a file that it did not create.

@@ -4,16 +4,17 @@ import copy
 import shlex
 import sys
 
+OUTER_TIMEOUT = 620
 EVENTS = (
-    ("SessionStart", 10),
-    ("PreToolUse", 620),
-    ("PostToolUse", 150),
-    ("UserPromptSubmit", 20),
+    ("SessionStart", OUTER_TIMEOUT),
+    ("PreToolUse", OUTER_TIMEOUT),
+    ("PostToolUse", OUTER_TIMEOUT),
+    ("UserPromptSubmit", OUTER_TIMEOUT),
     ("SessionEnd", 3),
-    ("Stop", 15),
-    ("SubagentStart", 10),
-    ("SubagentStop", 10),
-    ("PreCompact", 10),
+    ("Stop", OUTER_TIMEOUT),
+    ("SubagentStart", OUTER_TIMEOUT),
+    ("SubagentStop", OUTER_TIMEOUT),
+    ("PreCompact", OUTER_TIMEOUT),
 )
 CONTEXT_LIMITS = {
     "SessionStart": 40000,
@@ -59,3 +60,19 @@ def find_commands(settings):
 
 def foreign_commands(settings, is_bridge):
     return [command for command in find_commands(settings) if not is_bridge(command)]
+
+
+def report_unsupported(plan, path, settings, is_bridge):
+    """Name the handlers a bridge does not run as their own client does; their text can hold a secret and stays out."""
+    events = {event for event, _ in EVENTS}
+    for event, groups in settings.get("hooks", {}).items():
+        for handler in (handler for group in groups for handler in group.get("hooks", [])):
+            kind = handler.get("type", "command")
+            if is_bridge(handler.get("command", "")):
+                continue
+            if event not in events:
+                plan.skip(f"{path} hooks.{event}", "the bridge has no such event; the hook does not run")
+            elif kind != "command":
+                plan.skip(f"{path} hooks.{event}: {kind} handler", "the bridge runs commands only; the hook does not run")
+            elif "if" in handler:
+                plan.skip(f"{path} hooks.{event}: if", "the bridge ignores the condition; the hook runs every time")

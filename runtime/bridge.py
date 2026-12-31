@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the user's Claude Code hooks for native Codex hook events (installed by Twins)."""
 
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import fcntl
 import fnmatch
 import hashlib
@@ -11,12 +13,19 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 from shared import memory_folders, plugin_root, trusted_project
 
 HERE = Path(__file__).resolve().parent
 SKIP = ("/twins/bridge.py", "/twins/reverse_bridge.py", "/claude-compat/")
 SESSION_START_LIMIT = 40000
+DEFAULT_TIMEOUT = 600
+
+
+def get_time_limit(event_name):
+    """The time for all hooks of one event: a little less than the client gives this bridge (twins/hooks.py)."""
+    return 2 if event_name == "SessionEnd" else 610
 
 
 def safe_id(value):
@@ -69,19 +78,45 @@ def get_hook_name(command):
     return "inline hook"
 
 
-def call_hook(name, event, timeout, command, plugin=None):
+def start_async(command, payload, env=None):
+    """Start a hook nobody waits for; it cannot refuse anything."""
+    process = subprocess.Popen(
+        ["/bin/bash", "-c", command],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        cwd=payload.get("cwd") or None,
+        env=env,
+        start_new_session=True,
+    )
+    with contextlib.suppress(BrokenPipeError), process.stdin as stdin:
+        stdin.write(json.dumps(payload))
+    return {}
+
+
+def get_failure(name, text, must_block):
+    return {"deny": f"Claude hook {name} {text}, and it must block then."} if must_block else {
+        "context": f"Claude hook {name} {text}."}
+
+
+def call_hook(name, event, handler, time_left, plugin=None):
+    command, must_block = handler["command"], handler.get("onFailure") == "block"
     env = dict(os.environ, CLAUDE_PROJECT_DIR=event.get("cwd", os.getcwd()))
     if plugin is not None:
         env["CLAUDE_PLUGIN_ROOT"] = str(plugin)
+    if handler.get("async"):
+        return start_async(command, event, env)
     try:
         result = subprocess.run(["/bin/bash", "-c", command], input=json.dumps(event),
-            cwd=event.get("cwd") or None, env=env, capture_output=True, text=True, timeout=timeout)
+            cwd=event.get("cwd") or None, env=env, capture_output=True, text=True,
+            timeout=max(0.1, min(handler.get("timeout", DEFAULT_TIMEOUT), time_left())))
     except (OSError, subprocess.TimeoutExpired) as error:
-        return {"context": f"Claude hook {name} did not run: {type(error).__name__}."}
+        return get_failure(name, f"did not finish: {type(error).__name__}", must_block)
     if result.returncode == 2:
         return {"deny": result.stderr.strip() or result.stdout.strip() or f"Claude hook {name} refused."}
     if result.returncode != 0:
-        return {"context": f"Claude hook {name} exited with code {result.returncode}."}
+        return get_failure(name, f"exited with code {result.returncode}", must_block)
     try:
         output = json.loads(result.stdout or "{}")
     except ValueError:
@@ -92,8 +127,10 @@ def call_hook(name, event, timeout, command, plugin=None):
     if not isinstance(specific, dict):
         specific = {}
     decision = specific.get("permissionDecision")
-    if decision in ("deny", "ask") or output.get("decision") == "block":
-        # Codex has no `ask`; passing it through silently would bypass the guard.
+    if output.get("continue") is False and event.get("hook_event_name") not in ("Stop", "SubagentStop"):
+        return {"deny": output.get("stopReason") or f"Claude hook {name} stopped the session."}
+    if decision in ("deny", "ask", "defer") or output.get("decision") == "block":
+        # Codex has no `ask` or `defer`; passing it through silently would bypass the guard.
         return {"deny": specific.get("permissionDecisionReason") or output.get("reason")
                 or f"Claude hook {name} refused."}
     return {"context": specific.get("additionalContext", ""), "updatedInput": specific.get("updatedInput")}
@@ -168,7 +205,7 @@ def handlers(home, cwd, event_name, payload, problems):
                 command = handler.get("command", "")
                 if handler.get("type", "command") != "command" or any(part in command for part in SKIP):
                     continue  # A bridge must never call a bridge.
-                yield get_hook_name(command), command, handler.get("timeout", 60), plugin
+                yield get_hook_name(command), handler, plugin
 
 
 def read_skills(event):
@@ -343,20 +380,22 @@ def dispatch(home, event_name, event):
     if event_name == "PostToolUse" and event.get("tool_name") == "Bash":
         record_rule_reads(home, native)
     variants = translated_events(event, event_name) if event_name in ("PreToolUse", "PostToolUse") else [event]
-    problems = []
-    jobs = [(name, command, timeout, payload, plugin)
-            for payload in variants
-            for name, command, timeout, plugin in handlers(
-                home, event.get("cwd", os.getcwd()), event_name, payload, problems)]
+    problems, results = [], []
+    deadline = time.monotonic() + get_time_limit(event_name)
+    for payload in variants:
+        jobs = list(handlers(home, event.get("cwd", os.getcwd()), event_name, payload, problems))
+        with ThreadPoolExecutor(max(1, len(jobs))) as pool:
+            results += pool.map(
+                lambda job, payload=payload: call_hook(job[0], payload, job[1], lambda: deadline - time.monotonic(), job[2]),
+                jobs,
+            )
     contexts.extend(problems)
     updated = None
-    for name, command, timeout, payload, plugin in jobs:
-        result = call_hook(name, payload, timeout, command, plugin)
+    for result in results:
         if result.get("context"):
             contexts.append(result["context"])
         if result.get("deny"):
             denials.append(result["deny"])
-            break
         if result.get("updatedInput"):
             updated = result["updatedInput"]
     if denials:

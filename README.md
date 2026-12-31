@@ -150,3 +150,7 @@ scripts/check-sensitive.sh   # run before every push
 It checks built-in classes (user paths, emails, tokens, private keys, local proxy URLs),
 your home folder, login and git identity, and your own words from
 `~/.config/twins/sensitive-patterns.txt` (one extended regex per line, outside the repository).
+
+## License
+
+[MIT](LICENSE).

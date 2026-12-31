@@ -4,7 +4,7 @@ import tomllib
 
 from twins import mcp
 from twins.claude_to_codex import plan_instructions
-from twins.hooks import foreign_commands, with_bridge
+from twins.hooks import foreign_commands, report_unsupported, with_bridge
 from twins.plan import MARKER, RUNTIME, Plan, codex_home, is_bridge_command, read_json
 from twins.skills import claude_adapter, is_adapter, plan_adapter, plan_exclude
 
@@ -81,7 +81,14 @@ def plan_skills(plan, home, codex, project):
 
 
 def plan_hooks(plan, codex, path, script):
-    native = foreign_commands(read_json(codex / "hooks.json", {}), is_bridge_command)
+    settings = read_json(codex / "hooks.json", {})
+    report_unsupported(
+        plan,
+        codex / "hooks.json",
+        settings,
+        is_bridge_command,
+    )
+    native = foreign_commands(settings, is_bridge_command)
     plan.note(f"Codex hooks run through the reverse bridge at each event: {len(native)} handlers today.")
     plan.write_json(path, with_bridge(read_json(path, {}), script, context_limits=False))
     plan.infrastructure.add(path)

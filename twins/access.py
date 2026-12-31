@@ -3,7 +3,12 @@
 import re
 
 PROMPT = "prompt"
+SERVER_KEYS = {"serverName": str, "serverCommand": list, "serverUrl": str}
 LIMIT_KEYS = ("enabled", "enabled_tools", "disabled_tools", "default_tools_approval_mode")
+
+
+def is_server_item(item):
+    return any(isinstance(item.get(key), kind) for key, kind in SERVER_KEYS.items())
 
 
 def get_list(settings, key):
@@ -15,6 +20,9 @@ def get_list(settings, key):
     wrong = [index for index, item in enumerate(value) if not isinstance(item, kind)]
     if wrong:
         raise ValueError(f"{key} in the Claude settings: items {wrong} are not of type {kind.__name__}")
+    wrong = [index for index, item in enumerate(value) if kind is dict and not is_server_item(item)]
+    if wrong:
+        raise ValueError(f"{key} in the Claude settings: items {wrong} have no valid {', '.join(SERVER_KEYS)}")
     return value
 
 
@@ -65,7 +73,7 @@ def matches_entry(entry, name, server):
     if "serverCommand" in entry:
         args = server.get("args")
         return entry["serverCommand"] == [server.get("command"), *(args if isinstance(args, list) else [])]
-    return isinstance(server.get("url"), str) and matches_url(server["url"], str(entry.get("serverUrl")))
+    return isinstance(server.get("url"), str) and matches_url(server["url"], entry["serverUrl"])
 
 
 def is_allowed(settings, name, server):
@@ -134,7 +142,11 @@ def find_approved_tools(settings, name, current):
     return sorted(tool for tool, values in tools.items() if isinstance(values, dict) and values.get("approval_mode") == "approve")
 
 
+def get_ordered(value):
+    return sorted(value) if isinstance(value, list) else value
+
+
 def find_extra_limits(settings, name, current):
     """The limits in Codex that no rule of Claude asks for: the user set them, or a rule is gone since."""
     asked = get_limits_to_write(settings, name, {})
-    return sorted(key for key in LIMIT_KEYS if key in current and current[key] != asked.get(key))
+    return sorted(key for key in LIMIT_KEYS if key in current and get_ordered(current[key]) != asked.get(key))

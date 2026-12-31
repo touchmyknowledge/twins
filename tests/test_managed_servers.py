@@ -418,3 +418,16 @@ class ManagedServerTests(HomeTestCase):
         # Assert
         self.assertIn("MCP server files", [item for item, _ in report["conflicts"]])
         self.assertEqual(self.get_servers()["files"], dict(tools=dict(read=dict(approval_mode="approve"))))
+
+    def test_variables_are_named_only_when_codex_no_longer_gets_them(self):
+        # Arrange
+        self.get_report_for(files=dict(command="f", env=dict(A="1")))
+        self.config.write_text(self.config.read_text().replace('command = "f"\n', 'command = "f"\nenv_vars = ["MINE"]\n'))
+
+        # Act
+        report = self.get_report_for(files=dict(command="f", env=dict(A="${A}")))
+
+        # Assert
+        notes = " ".join(note for note in report["notes"] if "no longer in Codex" in note)
+        self.assertIn("env.MINE", notes)
+        self.assertNotIn("env.A", notes)

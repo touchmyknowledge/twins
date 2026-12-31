@@ -543,3 +543,72 @@ class RollbackAfterEditsTests(HomeTestCase):
         copies = list((self.home / ".twins/backups").rglob("*.written"))
         self.assertEqual({path.stat().st_mode & 0o777 for path in copies}, {0o600})
         self.assertEqual(len(copies), 2)
+
+    def test_a_restored_entry_without_a_final_newline_leaves_valid_toml(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="d", args=["old"]))
+        config.write_text(config.read_text().rstrip("\n"))
+        self.write_servers(db=dict(command="d", args=["new"]))
+        config.write_text(config.read_text() + '[profiles.x]\nmodel = "m"\n')
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        data = tomllib.loads(config.read_text())
+        self.assertEqual((data["mcp_servers"]["db"]["args"], data["profiles"]), (["old"], dict(x=dict(model="m"))))
+
+    def test_a_text_that_utf8_cannot_hold_does_not_stop_the_rollback(self):
+        # Arrange
+        build_codex(self.home)
+        state = write(self.home / ".claude.json", "{}")
+        self.migrate("codex-to-claude")
+        data = json.loads(state.read_text())
+        state.write_text(json.dumps(dict(data, cut="\ud83d")))
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertEqual(json.loads(state.read_text()), dict(cut="\ud83d"))
+
+    def test_a_server_the_user_removed_leaves_nothing_to_check(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="d"))
+        config.write_text(config.read_text().split("# twins-managed mcp_servers")[0] + 'model = "m"\n')
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertEqual(config.read_text(), 'model = "m"\n')
+
+    def test_a_changed_setting_of_twins_is_reported(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="d"))
+        config.write_text(config.read_text().replace("# <!-- twins-managed -->\n", ""))
+
+        # Act
+        code, result = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertIn(str(config), result["kept"])
+
+    def test_the_reason_for_a_kept_file_is_given(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="d"))
+        config.write_text(config.read_text() + "broken = \n")
+
+        # Act
+        _, result = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(result["problems"], [f"{config}: Twins could not take its parts out (TOMLDecodeError)"])

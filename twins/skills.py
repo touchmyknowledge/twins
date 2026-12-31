@@ -107,7 +107,7 @@ def is_own_policy(policy):
 def plan_codex_adapter(plan, target, source, build):
     """An adapter for Codex; a skill only the user may start keeps that limit, or is not migrated."""
     policy = get_policy_path(target)
-    if plan.is_planned(target):
+    if plan.is_planned(target) or not can_write_skill(target):
         return plan_adapter(plan, target, source, build)
     try:
         is_explicit = is_explicit_in_claude(source)

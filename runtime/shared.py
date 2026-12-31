@@ -7,6 +7,10 @@ import re
 import subprocess
 import tomllib
 
+# The limit of the SessionStart context that Twins asks Codex for; Codex counts 4 bytes as one token.
+SESSION_START_TOKENS = 40000
+BYTES_PER_TOKEN = 4
+
 
 def plugin_root(home, identifier):
     root = home / ".claude/plugins"

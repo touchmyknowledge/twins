@@ -4,6 +4,8 @@ import copy
 import shlex
 import sys
 
+from twins.plan import read_json
+
 OUTER_TIMEOUT = 620
 EVENTS = (
     ("SessionStart", OUTER_TIMEOUT),
@@ -62,6 +64,16 @@ def foreign_commands(settings, is_bridge):
     return [command for command in find_commands(settings) if not is_bridge(command)]
 
 
+def report_hook_files(plan, paths, is_bridge):
+    for path in paths:
+        try:
+            settings = read_json(path, {})
+        except ValueError as error:
+            plan.skip(path, f"hooks not read: {error}")
+            continue
+        report_unsupported(plan, path, settings, is_bridge)
+
+
 def report_unsupported(plan, path, settings, is_bridge):
     """Name the handlers a bridge does not run as their own client does; their text can hold a secret and stays out."""
     events = {event for event, _ in EVENTS}
@@ -74,5 +86,7 @@ def report_unsupported(plan, path, settings, is_bridge):
                 plan.skip(f"{path} hooks.{event}", "the bridge has no such event; the hook does not run")
             elif kind != "command":
                 plan.skip(f"{path} hooks.{event}: {kind} handler", "the bridge runs commands only; the hook does not run")
+            elif handler.get("async"):
+                plan.skip(f"{path} hooks.{event}: async", "the hook runs, but its answer does not reach the agent")
             elif "if" in handler:
                 plan.skip(f"{path} hooks.{event}: if", "the bridge ignores the condition; the hook runs every time")

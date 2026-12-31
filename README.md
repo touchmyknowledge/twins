@@ -78,8 +78,10 @@ A skill added later gets an adapter on the next `--apply`.
 - When `~/.claude.json` is missing, `claude-to-codex` keeps every migrated server, and `codex-to-claude`
   migrates no MCP server if some of them came from Claude.
 - A bridge runs the hooks of one event at the same time and gives each 600 seconds, as both clients do. A hook with
-  `onFailure: "block"` that fails or runs out of time refuses the call. The report names every hook a bridge
-  cannot run: `http`, `prompt`, `agent` and `mcp_tool` handlers, other events, and an `if` condition it ignores.
+  `onFailure: "block"` that fails or runs out of time refuses the call. The report names the hooks a bridge cannot
+  run as their own client does: `http`, `prompt`, `agent` and `mcp_tool` handlers, other events, hooks in
+  `config.toml`, an `if` condition (ignored) and `async` (the answer is lost). It reads the global settings, the
+  plugins and, with `--project`, that project.
 - The report shows a `Bash` permission rule by its program only, and a bridge names a failed hook by its
   script, because a command can hold a secret.
 - The report never shows an unsupported value inside MCP `args` or `env`, because it can be

@@ -4,7 +4,7 @@ import tomllib
 
 from twins import mcp
 from twins.claude_to_codex import plan_instructions
-from twins.hooks import foreign_commands, report_unsupported, with_bridge
+from twins.hooks import foreign_commands, report_hook_files, with_bridge
 from twins.plan import MARKER, RUNTIME, Plan, codex_home, is_bridge_command, read_json
 from twins.skills import claude_adapter, is_adapter, plan_adapter, plan_exclude
 
@@ -20,10 +20,18 @@ def plan_codex_to_claude(home, project=None, copies_env=False):
     plan_instructions(plan, codex / "AGENTS.md", claude / "CLAUDE.md")
     if (codex / "AGENTS.override.md").exists():
         plan.skip(codex / "AGENTS.override.md", "Codex-only override file")
-    plan.write(claude / "twins/reverse_bridge.py", (RUNTIME / "reverse_bridge.py").read_text())
-    plan.infrastructure.add(claude / "twins/reverse_bridge.py")
+    for name in ("reverse_bridge.py", "hook_runner.py"):
+        plan.write(claude / "twins" / name, (RUNTIME / name).read_text())
+        plan.infrastructure.add(claude / "twins" / name)
     plan_skills(plan, home, codex, project)
     plan_hooks(plan, codex, claude / "settings.json", claude / "twins/reverse_bridge.py")
+    report_hook_files(
+        plan,
+        [folder / "hooks.json" for folder in (codex, *([project / ".codex"] if project is not None else []))],
+        is_bridge_command,
+    )
+    for event in config.get("hooks", {}):
+        plan.skip(f"config.toml hooks.{event}", "the bridge reads hooks.json only; the hook does not run")
     plan_servers(plan, home, config, (codex / "config.toml"))
     if project is not None:
         plan_project_instructions(plan, project)
@@ -82,12 +90,6 @@ def plan_skills(plan, home, codex, project):
 
 def plan_hooks(plan, codex, path, script):
     settings = read_json(codex / "hooks.json", {})
-    report_unsupported(
-        plan,
-        codex / "hooks.json",
-        settings,
-        is_bridge_command,
-    )
     native = foreign_commands(settings, is_bridge_command)
     plan.note(f"Codex hooks run through the reverse bridge at each event: {len(native)} handlers today.")
     plan.write_json(path, with_bridge(read_json(path, {}), script, context_limits=False))

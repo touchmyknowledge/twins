@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Run the user's Claude Code hooks for native Codex hook events (installed by Twins)."""
 
-from concurrent.futures import ThreadPoolExecutor
-import contextlib
 import fcntl
 import fnmatch
 import hashlib
@@ -11,21 +9,15 @@ import os
 from pathlib import Path
 import re
 import shlex
-import subprocess
 import sys
-import time
 
+from hook_runner import call_all
 from shared import memory_folders, plugin_root, trusted_project
 
 HERE = Path(__file__).resolve().parent
 SKIP = ("/twins/bridge.py", "/twins/reverse_bridge.py", "/claude-compat/")
 SESSION_START_LIMIT = 40000
-DEFAULT_TIMEOUT = 600
-
-
-def get_time_limit(event_name):
-    """The time for all hooks of one event: a little less than the client gives this bridge (twins/hooks.py)."""
-    return 2 if event_name == "SessionEnd" else 610
+BLOCK_EVENTS = {"UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop"}
 
 
 def safe_id(value):
@@ -67,73 +59,6 @@ def file_events(event):
             data["tool_response"] = {"filePath": absolute}
             result.append(data)
     return result
-
-
-def get_hook_name(command):
-    """The script of a hook; the command itself can hold a secret and does not go into a message."""
-    for word in re.split(r"[\s'\"`;&|()<>]+", command):
-        name = word.rpartition("/")[2]
-        if "=" not in word and "://" not in word and re.fullmatch(r"[A-Za-z0-9_.-]+\.(py|sh|js|cjs|mjs|ts|rb)", name):
-            return name
-    return "inline hook"
-
-
-def start_async(command, payload, env=None):
-    """Start a hook nobody waits for; it cannot refuse anything."""
-    process = subprocess.Popen(
-        ["/bin/bash", "-c", command],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        cwd=payload.get("cwd") or None,
-        env=env,
-        start_new_session=True,
-    )
-    with contextlib.suppress(BrokenPipeError), process.stdin as stdin:
-        stdin.write(json.dumps(payload))
-    return {}
-
-
-def get_failure(name, text, must_block):
-    return {"deny": f"Claude hook {name} {text}, and it must block then."} if must_block else {
-        "context": f"Claude hook {name} {text}."}
-
-
-def call_hook(name, event, handler, time_left, plugin=None):
-    command, must_block = handler["command"], handler.get("onFailure") == "block"
-    env = dict(os.environ, CLAUDE_PROJECT_DIR=event.get("cwd", os.getcwd()))
-    if plugin is not None:
-        env["CLAUDE_PLUGIN_ROOT"] = str(plugin)
-    if handler.get("async"):
-        return start_async(command, event, env)
-    try:
-        result = subprocess.run(["/bin/bash", "-c", command], input=json.dumps(event),
-            cwd=event.get("cwd") or None, env=env, capture_output=True, text=True,
-            timeout=max(0.1, min(handler.get("timeout", DEFAULT_TIMEOUT), time_left())))
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return get_failure(name, f"did not finish: {type(error).__name__}", must_block)
-    if result.returncode == 2:
-        return {"deny": result.stderr.strip() or result.stdout.strip() or f"Claude hook {name} refused."}
-    if result.returncode != 0:
-        return get_failure(name, f"exited with code {result.returncode}", must_block)
-    try:
-        output = json.loads(result.stdout or "{}")
-    except ValueError:
-        return {"context": result.stdout.strip()} if result.stdout.strip() else {}
-    if not isinstance(output, dict):
-        return {"context": result.stdout.strip()}
-    specific = output.get("hookSpecificOutput") or {}
-    if not isinstance(specific, dict):
-        specific = {}
-    decision = specific.get("permissionDecision")
-    if output.get("continue") is False and event.get("hook_event_name") not in ("Stop", "SubagentStop"):
-        return {"deny": output.get("stopReason") or f"Claude hook {name} stopped the session."}
-    if decision in ("deny", "ask", "defer") or output.get("decision") == "block":
-        # Codex has no `ask` or `defer`; passing it through silently would bypass the guard.
-        return {"deny": specific.get("permissionDecisionReason") or output.get("reason")
-                or f"Claude hook {name} refused."}
-    return {"context": specific.get("additionalContext", ""), "updatedInput": specific.get("updatedInput")}
 
 
 def ancestors(cwd):
@@ -180,6 +105,7 @@ def source_settings(home, cwd, problems):
 
 
 def handlers(home, cwd, event_name, payload, problems):
+    seen = set()
     settings_layers = list(source_settings(home, cwd, problems))
     sources = [(settings, None) for settings in settings_layers]
     enabled = {}
@@ -203,9 +129,12 @@ def handlers(home, cwd, event_name, payload, problems):
                 continue
             for handler in group.get("hooks", []):
                 command = handler.get("command", "")
-                if handler.get("type", "command") != "command" or any(part in command for part in SKIP):
+                if not command or handler.get("type", "command") != "command" or any(part in command for part in SKIP):
                     continue  # A bridge must never call a bridge.
-                yield get_hook_name(command), handler, plugin
+                key = json.dumps([handler, str(plugin)], sort_keys=True)
+                if key not in seen:
+                    seen.add(key)
+                    yield handler, plugin
 
 
 def read_skills(event):
@@ -226,6 +155,13 @@ def read_skills(event):
             if match:
                 skills.append(match.group(1).strip().strip('"\''))
     return skills
+
+
+def create_env(event, plugin):
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=event.get("cwd", os.getcwd()))
+    if plugin is not None:
+        env["CLAUDE_PLUGIN_ROOT"] = str(plugin)
+    return env
 
 
 def translated_events(event, event_name):
@@ -380,36 +316,39 @@ def dispatch(home, event_name, event):
     if event_name == "PostToolUse" and event.get("tool_name") == "Bash":
         record_rule_reads(home, native)
     variants = translated_events(event, event_name) if event_name in ("PreToolUse", "PostToolUse") else [event]
-    problems, results = [], []
-    deadline = time.monotonic() + get_time_limit(event_name)
-    for payload in variants:
-        jobs = list(handlers(home, event.get("cwd", os.getcwd()), event_name, payload, problems))
-        with ThreadPoolExecutor(max(1, len(jobs))) as pool:
-            results += pool.map(
-                lambda job, payload=payload: call_hook(job[0], payload, job[1], lambda: deadline - time.monotonic(), job[2]),
-                jobs,
-            )
+    problems = []
+    jobs = [
+        (handler, payload, create_env(event, plugin))
+        for payload in variants
+        for handler, plugin in handlers(home, event.get("cwd", os.getcwd()), event_name, payload, problems)
+    ]
+    results = call_all("Claude", event_name, jobs)
     contexts.extend(problems)
-    updated = None
+    updated, stops = None, []
     for result in results:
-        if result.get("context"):
-            contexts.append(result["context"])
-        if result.get("deny"):
-            denials.append(result["deny"])
-        if result.get("updatedInput"):
-            updated = result["updatedInput"]
-    if denials:
-        if event_name == "PreToolUse":
-            return {"hookSpecificOutput": {"hookEventName": event_name, "permissionDecision": "deny",
-                                          "permissionDecisionReason": "\n\n".join(denials)}}
-        return {"decision": "block", "reason": "\n\n".join(denials)}
+        contexts.append(result.get("context"))
+        stops += [result["stop"]] if result.get("stop") else []
+        # Codex has no `ask` or `defer`; passing it through silently would bypass the guard.
+        denials += [result[key] for key in ("deny", "ask") if result.get(key)]
+        updated = result.get("updatedInput") or updated
+    reason = "\n\n".join(denials)
+    if denials and event_name == "PreToolUse":
+        return {"hookSpecificOutput": {"hookEventName": event_name, "permissionDecision": "deny",
+                                      "permissionDecisionReason": reason}}
+    if denials and event_name in BLOCK_EVENTS:
+        return {"decision": "block", "reason": reason}
+    if denials and event_name == "PreCompact":
+        stops.append(reason)
+    elif denials:
+        contexts.append(reason)
     contexts = list(dict.fromkeys(filter(None, contexts)))
     specific = {"hookEventName": event_name}
     if contexts:
         specific["additionalContext"] = "\n\n".join(contexts)
     if updated and event_name == "PreToolUse" and event.get("tool_name") == "Bash":
         specific.update(permissionDecision="allow", updatedInput=updated)
-    return {"hookSpecificOutput": specific} if len(specific) > 1 else {}
+    answer = {"hookSpecificOutput": specific} if len(specific) > 1 else {}
+    return dict(answer, **{"continue": False, "stopReason": "\n\n".join(stops)}) if stops else answer
 
 
 def main():

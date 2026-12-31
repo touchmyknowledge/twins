@@ -2,11 +2,11 @@
 
 import tomllib
 
-from twins import mcp
+from twins import access, mcp
 from twins.hooks import with_bridge
 from twins.plan import FALLBACK, MARKER, RUNTIME, Plan, codex_home, load_runtime_shared, read_json
 from twins.unmerge import get_server_digest
-from twins.skills import codex_adapter, command_adapter, is_adapter, plan_adapter, plan_exclude
+from twins.skills import codex_adapter, command_adapter, get_policy_path, is_adapter, plan_codex_adapter, plan_exclude
 
 RUNTIME_FILES = ("bridge.py", "shared.py", "workflow.mjs", "INSTRUCTIONS.md")
 
@@ -20,7 +20,12 @@ def plan_claude_to_codex(home, project=None):
         plan.write(codex / "twins" / name, (RUNTIME / name).read_text())
         plan.infrastructure.add(codex / "twins" / name)
     plan.needs_source("workflow.mjs", "runs Claude workflows through the `claude` CLI; needs Claude Code installed")
-    plan_config(plan, home, codex / "config.toml")
+    plan_config(
+        plan,
+        home,
+        settings,
+        codex / "config.toml",
+    )
     plan_skills(plan, home, settings, project)
     plan_hooks(plan, codex / "hooks.json", codex / "twins/bridge.py")
     report_permissions(plan, claude, project)
@@ -42,7 +47,12 @@ def plan_instructions(plan, source, target):
     plan.link(target, source)
 
 
-def plan_config(plan, home, path):
+def plan_config(
+    plan,
+    home,
+    settings,
+    path,
+):
     original = text = plan.current_text(path) or ""
     try:
         config = tomllib.loads(text)
@@ -54,7 +64,13 @@ def plan_config(plan, home, path):
     elif "CLAUDE.md" not in fallback:
         plan.conflict(path, "project_doc_fallback_filenames is set; add \"CLAUDE.md\" by hand")
     noted = len(plan.notes)
-    text = plan_servers(plan, home, config, text)
+    text = plan_servers(
+        plan,
+        home,
+        settings,
+        config,
+        text,
+    )
     tomllib.loads(text)
     changed = text != original
     if changed and not plan.write(path, text):
@@ -71,7 +87,37 @@ def note_kept(plan, name, managed):
         plan.note(f"MCP server {name}: the entry of an earlier run is kept; it can be out of date.")
 
 
-def plan_servers(plan, home, config, text):
+def without_refused(plan, settings, servers):
+    """The servers Claude itself lets the user reach, and the reasons for the others."""
+    allowed, refused = {}, {}
+    for name, server in servers.items():
+        reason = access.find_refusal(
+            settings,
+            name,
+            server,
+        ) if isinstance(server, dict) else None
+        if reason is None:
+            allowed[name] = server
+            continue
+        refused[name] = reason
+        plan.skip(f"MCP server {name}", f"{reason}; not migrated")
+    return allowed, refused
+
+
+def note_projects(plan, projects, name):
+    folders = access.find_projects_without(projects, name)
+    if folders:
+        plan.note(f"MCP server {name} is disabled in Claude for {', '.join(folders)}; Codex starts it there too. "
+                  f"To stop it, set `enabled = false` for it in the `.codex/config.toml` of the project.")
+
+
+def plan_servers(
+    plan,
+    home,
+    settings,
+    config,
+    text,
+):
     state = home / ".claude.json"
     source = read_json(state, None)
     existing = config.get("mcp_servers", {})
@@ -83,7 +129,11 @@ def plan_servers(plan, home, config, text):
         if managed:
             plan.note(f"No {state}; the MCP servers of an earlier run are kept.")
         return text
-    servers = source.get("mcpServers", {})
+    servers, refused = without_refused(
+        plan,
+        settings,
+        source.get("mcpServers", {}),
+    )
     for name, server in servers.items():
         entry, unknown = mcp.claude_to_codex(server)
         for key in unknown:
@@ -91,14 +141,18 @@ def plan_servers(plan, home, config, text):
         if entry is None:
             note_kept(plan, name, managed)
             continue
+        note_projects(plan, source.get("projects", {}), name)
+        limits = access.get_limits(settings, name, existing.get(name, {}) if name in managed else {})
         if name in existing:
             current = mcp.without_empty_env({k: v for k, v in existing[name].items() if k in mcp.COMMON})
-            if current == entry:
+            is_limited = all(existing[name].get(key) == value for key, value in limits.items())
+            if current == entry and (is_limited or name not in managed):
                 plan.in_place.add(f"mcp:{name}")
                 continue
             if name not in managed:
                 plan.conflict(f"MCP server {name}", "Codex already has a different server with this name; kept")
                 continue
+        entry = dict(entry, **limits)
         try:
             table = mcp.toml_table(name, entry)
         except ValueError as error:
@@ -108,7 +162,7 @@ def plan_servers(plan, home, config, text):
         plan.added_servers.setdefault(codex_home(home) / "config.toml", {})[name] = get_server_digest(entry)
         if name in managed:
             text = mcp.create_config_with_server(text, name, table)
-            dropped = sorted(set(existing[name]) - mcp.COMMON - {"tools"})
+            dropped = sorted(set(existing[name]) - mcp.COMMON - {"tools", *access.LIMIT_KEYS})
             dropped += [f"env.{key}" for key in sorted(set(current.get("env", {})) - set(entry.get("env", {})))]
             if dropped:
                 plan.note(f"MCP server {name}: written from Claude again; no longer in Codex: {', '.join(dropped)}.")
@@ -117,9 +171,10 @@ def plan_servers(plan, home, config, text):
     for name in managed:
         if name not in servers:
             text = mcp.without_managed(text, name)
-            plan.note(f"MCP server {name}: removed from Codex, because Claude no longer has it.")
+            reason = refused.get(name, "Claude no longer has it")
+            plan.note(f"MCP server {name}: removed from Codex, because {reason}.")
     for location, values in source.get("projects", {}).items():
-        if values.get("mcpServers"):
+        if isinstance(values, dict) and values.get("mcpServers"):
             plan.skip(f"MCP servers of project {location}", "project-scoped servers are not migrated")
     return text
 
@@ -130,7 +185,7 @@ def plan_skills(plan, home, settings, project):
         if is_adapter(source):
             plan.note(f"{source.parent.name}: Twins adapter of a Codex skill; not linked back.")
             continue
-        plan_adapter(plan, target / source.parent.name / "SKILL.md", source, codex_adapter)
+        plan_codex_adapter(plan, target / source.parent.name / "SKILL.md", source, codex_adapter)
     shared = load_runtime_shared()
     for identifier, enabled in settings.get("enabledPlugins", {}).items():
         if not enabled:
@@ -142,10 +197,10 @@ def plan_skills(plan, home, settings, project):
             continue
         prefix = identifier.split("@", 1)[0] + "-"
         for source in sorted((root / "skills").glob("*/SKILL.md")):
-            plan_adapter(plan, target / (prefix + source.parent.name) / "SKILL.md", source, codex_adapter)
+            plan_codex_adapter(plan, target / (prefix + source.parent.name) / "SKILL.md", source, codex_adapter)
         report_files(plan, root / "commands", "plugin command")
     for command in sorted((claude / "commands").glob("*.md")):
-        plan_adapter(plan, target / command.stem / "SKILL.md", command, command_adapter)
+        plan_codex_adapter(plan, target / command.stem / "SKILL.md", command, command_adapter)
     nested = [path for path in (claude / "commands").rglob("*.md") if path.parent != claude / "commands"]
     for path in sorted(nested):
         plan.skip(path, "nested command not migrated")
@@ -158,8 +213,9 @@ def plan_skills(plan, home, settings, project):
         destination = project / ".agents/skills" / source.parent.name / "SKILL.md"
         if is_adapter(source):
             continue
-        if plan_adapter(plan, destination, source, codex_adapter):
+        if plan_codex_adapter(plan, destination, source, codex_adapter):
             made.append(destination)
+            made += [path for path in [get_policy_path(destination)] if path in plan.writes or path.is_file()]
     plan_exclude(plan, project, made)
 
 

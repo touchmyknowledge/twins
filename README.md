@@ -58,6 +58,11 @@ A skill added later gets an adapter on the next `--apply`.
     you added to it are removed, and the report names them, `env` variables included;
   - when it can no longer be converted, its earlier entry stays, with a note in the report;
   - when it is gone from Claude, all its tables are removed, with a note in the report.
+- Limits of Claude on an MCP server go with it. A denied tool becomes `disabled_tools`; an `ask` rule makes Codex
+  ask for every tool of the server. A server that Claude denies, or whose deny rule Codex cannot express, is not
+  migrated, and an earlier entry is removed. Limits that you set in Codex stay. Twins never carries an `allow` rule.
+- A server with `enabled_tools` or `disabled_tools` in Codex is not migrated to Claude.
+- A skill that only the user may start (`disable-model-invocation`, `allow_implicit_invocation: false`) keeps that limit.
 - When `~/.claude.json` is missing, `claude-to-codex` keeps every migrated server, and `codex-to-claude`
   migrates no MCP server if some of them came from Claude.
 - The report never shows an unsupported value inside MCP `args` or `env`, because it can be
@@ -82,7 +87,8 @@ A skill added later gets an adapter on the next `--apply`.
 
 ## Not migrated
 
-Twins never creates or changes permissions, sandbox, approval or trust settings.
+Twins never grants a permission and never changes sandbox, approval policy or trust settings. The only limits it
+writes are those of an MCP server or a skill (see Guarantees).
 The report lists these items of the source as `not migrated`:
 
 - Claude: every `permissions` rule (`allow`, `deny`, `ask`, and the other keys) in user and project settings.

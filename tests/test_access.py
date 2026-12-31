@@ -1,0 +1,302 @@
+import json
+import tomllib
+
+from helpers import HomeTestCase, skill, write
+
+READ_ONLY_POLICY = "policy:\n  allow_implicit_invocation: false\n"
+
+
+class AccessTestCase(HomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.config = self.home / ".codex/config.toml"
+        self.state = self.home / ".claude.json"
+        self.settings = self.home / ".claude/settings.json"
+
+    def get_report(self, direction="claude-to-codex"):
+        code, report = self.twins(
+            "migrate",
+            direction,
+            "--apply",
+        )
+        self.assertNotEqual(code, 2, self.last_stderr)
+        return report
+
+    def get_servers(self):
+        return tomllib.loads(self.config.read_text()).get("mcp_servers", {})
+
+    def write_claude(self, permissions=None, servers=("files",), **settings):
+        entries = {name: dict(command=name) for name in servers}
+        write(self.state, json.dumps(dict(mcpServers=entries)))
+        write(self.settings, json.dumps(dict(settings, permissions=permissions or {})))
+
+
+class ClaudeRestrictionTests(AccessTestCase):
+    def test_a_denied_server_is_not_migrated(self):
+        for rule in ("mcp__files", "mcp__files__*", "mcp__*", "mcp__fil*", "*"):
+            with self.subTest(rule):
+                # Arrange
+                self.config.unlink(missing_ok=True)
+                self.write_claude(dict(deny=[rule]))
+
+                # Act
+                report = self.get_report()
+
+                # Assert
+                self.assertEqual(self.get_servers(), {})
+                expected = [
+                    "MCP server files",
+                    "a deny rule of Claude blocks it; not migrated",
+                ]
+                self.assertIn(expected, report["not_migrated"])
+
+    def test_a_deny_rule_that_codex_cannot_express_stops_the_server(self):
+        for rule in ("mcp__files__get_*", "mcp__files__write(path:/x)"):
+            with self.subTest(rule):
+                # Arrange
+                self.config.unlink(missing_ok=True)
+                self.write_claude(dict(deny=[rule]))
+
+                # Act
+                report = self.get_report()
+
+                # Assert
+                self.assertEqual(self.get_servers(), {})
+                self.assertIn("MCP server files", [item for item, _ in report["not_migrated"]])
+
+    def test_denied_tools_are_disabled_in_codex(self):
+        # Arrange
+        self.write_claude(dict(deny=["mcp__files__write", "mcp__files__delete", "mcp__other__x", "Bash(rm:*)"]))
+
+        # Act
+        self.get_report()
+        again = self.get_report()
+
+        # Assert
+        self.assertEqual(self.get_servers()["files"], dict(command="files", disabled_tools=["delete", "write"]))
+        self.assertEqual(again["writes"], [])
+
+    def test_an_ask_rule_makes_codex_ask_for_every_tool_of_the_server(self):
+        for rule in ("mcp__files", "mcp__files__*", "mcp__files__write", "mcp__files__get_*", "mcp__*"):
+            with self.subTest(rule):
+                # Arrange
+                self.config.unlink(missing_ok=True)
+                self.write_claude(dict(ask=[rule], allow=["mcp__files__read"]), servers=("files",))
+
+                # Act
+                self.get_report()
+
+                # Assert
+                expected = dict(command="files", default_tools_approval_mode="prompt")
+                self.assertEqual(self.get_servers()["files"], expected)
+
+    def test_a_name_that_only_starts_the_same_is_another_server(self):
+        # Arrange
+        rules = dict(deny=["mcp__files", "mcp__myself__x"], ask=["mcp__files__x"])
+        self.write_claude(rules, servers=("files2", "my"))
+
+        # Act
+        self.get_report()
+
+        # Assert
+        self.assertEqual(self.get_servers(), dict(files2=dict(command="files2"), my=dict(command="my")))
+
+    def test_a_server_name_is_compared_the_way_claude_writes_it_in_a_rule(self):
+        # Arrange
+        self.write_claude(dict(deny=["mcp__my_files__write"]), servers=("my files",))
+
+        # Act
+        self.get_report()
+
+        # Assert
+        self.assertEqual(self.get_servers()["my files"]["disabled_tools"], ["write"])
+
+    def test_a_server_denied_later_is_removed_from_codex(self):
+        # Arrange
+        self.write_claude()
+        self.get_report()
+        self.write_claude(dict(deny=["mcp__files"]))
+
+        # Act
+        report = self.get_report()
+
+        # Assert
+        self.assertEqual(self.get_servers(), {})
+        self.assertTrue(any("MCP server files" in note and "removed" in note for note in report["notes"]))
+
+    def test_a_tool_denied_later_is_disabled_and_the_user_limits_stay(self):
+        # Arrange
+        self.write_claude()
+        self.get_report()
+        limits = 'enabled = false\nenabled_tools = ["read"]\ndisabled_tools = ["old"]\ndefault_tools_approval_mode = "writes"\n'
+        self.config.write_text(self.config.read_text() + limits)
+        self.write_claude(dict(deny=["mcp__files__write"]))
+
+        # Act
+        report = self.get_report()
+        again = self.get_report()
+
+        # Assert
+        expected = dict(
+            command="files",
+            enabled=False,
+            enabled_tools=["read"],
+            disabled_tools=["old", "write"],
+            default_tools_approval_mode="writes",
+        )
+        self.assertEqual(self.get_servers()["files"], expected)
+        self.assertEqual(again["writes"], [])
+        self.assertFalse(any("no longer in Codex" in note for note in report["notes"]))
+
+    def test_an_approve_default_of_the_user_gives_way_to_an_ask_rule(self):
+        # Arrange
+        self.write_claude()
+        self.get_report()
+        self.config.write_text(self.config.read_text() + 'default_tools_approval_mode = "approve"\n')
+        self.write_claude(dict(ask=["mcp__files"]))
+
+        # Act
+        self.get_report()
+
+        # Assert
+        self.assertEqual(self.get_servers()["files"]["default_tools_approval_mode"], "prompt")
+
+    def test_a_server_denied_by_the_settings_lists_is_not_migrated(self):
+        lists = {
+            "denied by name": dict(deniedMcpServers=[dict(serverName="files")]),
+            "denied by command": dict(deniedMcpServers=[dict(serverCommand=["files"])]),
+            "allowlist without it": dict(allowedMcpServers=[dict(serverName="other")]),
+            "empty allowlist": dict(allowedMcpServers=[]),
+        }
+        for label, settings in lists.items():
+            with self.subTest(label):
+                # Arrange
+                self.config.unlink(missing_ok=True)
+                self.write_claude(**settings)
+
+                # Act
+                report = self.get_report()
+
+                # Assert
+                self.assertEqual(self.get_servers(), {})
+                self.assertIn("MCP server files", [item for item, _ in report["not_migrated"]])
+
+    def test_a_server_disabled_for_a_project_is_named(self):
+        # Arrange
+        self.write_claude(servers=("files", "other"))
+        data = json.loads(self.state.read_text())
+        data["projects"] = {
+            "/work/a": dict(disabledMcpServers=["files"]),
+            "/work/b": dict(disabledMcpServers=["files", "unknown"]),
+            "/work/c": None,
+        }
+        self.state.write_text(json.dumps(data))
+
+        # Act
+        report = self.get_report()
+
+        # Assert
+        notes = [note for note in report["notes"] if "disabled in Claude" in note]
+        self.assertEqual(len(notes), 1)
+        for part in ("MCP server files", "/work/a", "/work/b"):
+            self.assertIn(part, notes[0])
+
+
+class CodexRestrictionTests(AccessTestCase):
+    def test_a_server_with_a_tool_list_is_not_migrated_to_claude(self):
+        for limit in ('disabled_tools = ["write"]', 'enabled_tools = ["read"]', "enabled_tools = []"):
+            with self.subTest(limit):
+                # Arrange
+                self.state.unlink(missing_ok=True)
+                write(self.config, f'[mcp_servers.files]\ncommand = "f"\n{limit}\n[mcp_servers.free]\ncommand = "g"\n')
+
+                # Act
+                report = self.get_report("codex-to-claude")
+
+                # Assert
+                self.assertEqual(list(json.loads(self.state.read_text())["mcpServers"]), ["free"])
+                self.assertIn("MCP server files", [item for item, _ in report["not_migrated"]])
+
+    def test_an_empty_list_of_disabled_tools_is_no_limit(self):
+        # Arrange
+        write(self.config, '[mcp_servers.files]\ncommand = "f"\ndisabled_tools = []\n')
+
+        # Act
+        self.get_report("codex-to-claude")
+
+        # Assert
+        self.assertIn("files", json.loads(self.state.read_text())["mcpServers"])
+
+
+class SkillInvocationTests(AccessTestCase):
+    def write_skill(self, flag=""):
+        text = skill("deploy", "Deploy").replace("description:", flag + "description:", 1)
+        return write(self.home / ".claude/skills/deploy/SKILL.md", text)
+
+    def test_a_skill_claude_may_not_start_is_explicit_in_codex_too(self):
+        adapter = self.home / ".agents/skills/deploy"
+        for value in ("true", "True", '"true"', "yes"):
+            with self.subTest(value):
+                # Arrange
+                self.write_skill(f"disable-model-invocation: {value}\n")
+
+                # Act
+                self.get_report()
+                again = self.get_report()
+
+                # Assert
+                self.assertTrue((adapter / "agents/openai.yaml").read_text().endswith(READ_ONLY_POLICY))
+                self.assertTrue((adapter / "SKILL.md").is_file())
+                self.assertEqual(again["writes"], [])
+
+    def test_an_ordinary_skill_gets_no_policy_file(self):
+        for flag in ("", "disable-model-invocation: false\n"):
+            with self.subTest(flag):
+                # Arrange
+                self.write_skill(flag)
+
+                # Act
+                self.get_report()
+
+                # Assert
+                self.assertFalse((self.home / ".agents/skills/deploy/agents").exists())
+
+    def test_a_flag_removed_in_claude_is_removed_in_codex(self):
+        # Arrange
+        self.write_skill("disable-model-invocation: true\n")
+        self.get_report()
+        self.write_skill()
+
+        # Act
+        self.get_report()
+
+        # Assert
+        policy = (self.home / ".agents/skills/deploy/agents/openai.yaml").read_text()
+        self.assertIn("allow_implicit_invocation: true", policy)
+
+    def test_a_skill_is_not_migrated_when_its_limit_cannot_be_written(self):
+        # Arrange
+        own = write(self.home / ".agents/skills/deploy/agents/openai.yaml", "interface: {}\n")
+        self.write_skill("disable-model-invocation: true\n")
+
+        # Act
+        report = self.get_report()
+
+        # Assert
+        self.assertEqual(own.read_text(), "interface: {}\n")
+        self.assertFalse((self.home / ".agents/skills/deploy/SKILL.md").exists())
+        self.assertIn(str(own), [path for path, _ in report["conflicts"]])
+
+    def test_a_codex_skill_without_implicit_use_is_marked_for_claude(self):
+        for policy, marked in ((READ_ONLY_POLICY, True), ("policy:\n  allow_implicit_invocation: true\n", False)):
+            with self.subTest(policy):
+                # Arrange
+                write(self.home / ".agents/skills/lint/SKILL.md", skill("lint", "Lint"))
+                write(self.home / ".agents/skills/lint/agents/openai.yaml", policy)
+
+                # Act
+                self.get_report("codex-to-claude")
+
+                # Assert
+                adapter = (self.home / ".claude/skills/lint/SKILL.md").read_text()
+                self.assertEqual("disable-model-invocation: true\n" in adapter.split("---")[1], marked)

@@ -232,14 +232,16 @@ def clean_changed(path, entry, directory, problems):
 def is_bridge_in_use(path, kept):
     """True when `path` is a bridge, or a file beside it, that a settings file left as it is still names."""
     files = [Path(item) for item in kept]
-    bridges = [str(path.parent.parent) + bridge for bridge in TWINS_BRIDGES]
+    bridges = [bridge for bridge in TWINS_BRIDGES if Path(f"{path.parent.parent}{bridge}").exists()]
     texts = [item.read_text(errors="replace").replace("\\/", "/") for item in files if item.is_file()]
     return path.parent.name == "twins" and any(bridge in text for bridge in bridges for text in texts)
 
 
 def is_policy_in_use(path):
     """True for the limit of a skill that stays: its adapter is of an earlier apply or the user changed it."""
-    return path.name == "openai.yaml" and (path.parent.parent / "SKILL.md").exists()
+    if path.name != "openai.yaml" or not (path.parent.parent / "SKILL.md").exists():
+        return False
+    return "allow_implicit_invocation: false" in path.read_text(errors="replace")
 
 
 def find_done(directory):
@@ -271,7 +273,7 @@ def rollback(home, backup=None):
             for key in clean_changed(path, entry, directory, result["problems"]):
                 result[key].append(str(path))
             continue
-        if entry["created"] and (is_bridge_in_use(path, result["kept"]) or is_policy_in_use(path)):
+        if is_policy_in_use(path) or (entry["created"] and is_bridge_in_use(path, result["kept"])):
             result["kept"].append(str(path))
             continue
         if entry["created"]:

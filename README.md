@@ -93,7 +93,8 @@ A skill added later gets an adapter on the next `--apply`.
   In a settings file you changed after the apply (`config.toml`, `hooks.json`, `settings.json`, `.claude.json`)
   it takes out only what Twins added; the text before that is saved in the backup folder.
   An MCP server that you changed stays, and the file is listed as kept too. A server that the apply changed or
-  removed goes back to its earlier entry. For this the backup folder also holds these files as Twins wrote them.
+  removed goes back to its earlier entry. For this the backup folder also holds these files as Twins wrote them. A backup of an earlier Twins
+  has no such copies, so a changed settings file is only kept.
   Any other changed file is kept and listed, and the exit code is 1. A bridge stays while a kept file names it,
   and the limit of a skill stays with an adapter you changed.
   The backup is still marked done, so the next `twins rollback` goes to the older apply;

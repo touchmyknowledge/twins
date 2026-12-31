@@ -323,14 +323,14 @@ class RollbackAfterEditsTests(HomeTestCase):
         self.edit_json(settings, change)
         for manifest in (self.home / ".twins/backups").glob("*/manifest.json"):
             self.edit_json(manifest, lambda data: [entry.pop("written", None) for entry in data["entries"]])
+        edited = settings.read_text()
 
         # Act
         code, result = self.twins("rollback")
 
         # Assert
         self.assertEqual(code, 1)
-        self.assertEqual(len(self.get_commands(settings)), 1)
-        self.assertTrue(self.get_commands(settings)[0].endswith("; echo mine"))
+        self.assertEqual(settings.read_text(), edited)
         self.assertTrue(bridge.is_file())
         self.assertIn(str(settings), result["kept"])
 
@@ -612,3 +612,54 @@ class RollbackAfterEditsTests(HomeTestCase):
 
         # Assert
         self.assertEqual(result["problems"], [f"{config}: Twins could not take its parts out (TOMLDecodeError)"])
+
+    def test_a_handler_the_user_changed_in_any_part_stays_with_its_bridge(self):
+        def set_timeout(group):
+            group["hooks"][0]["timeout"] = 99
+
+        def set_matcher(group):
+            group["matcher"] = "x"
+
+        def set_home(group):
+            command = group["hooks"][0]["command"]
+            group["hooks"][0]["command"] = command.replace(str(self.home), "$HOME")
+
+        for direction, (settings_name, bridge_name) in BRIDGES.items():
+            for change in (set_timeout, set_matcher, set_home):
+                with self.subTest(f"{direction} {change.__name__}"):
+                    # Arrange
+                    self.tearDown()
+                    self.setUp()
+                    settings, bridge = self.home / settings_name, self.home / bridge_name
+                    self.migrate(direction)
+                    self.edit_json(settings, lambda data, change=change: change(data["hooks"]["Stop"][0]))
+                    edited = json.loads(settings.read_text())["hooks"]["Stop"]
+
+                    # Act
+                    code, result = self.twins("rollback")
+
+                    # Assert
+                    self.assertEqual(code, 1)
+                    self.assertEqual(json.loads(settings.read_text())["hooks"], dict(Stop=edited))
+                    self.assertTrue(bridge.is_file())
+                    self.assertIn(str(settings), result["kept"])
+
+    def test_a_limit_set_by_the_apply_stays_and_a_lifted_one_comes_back(self):
+        text = "---\nname: deploy\ndescription: Deploy\n{}---\nx\n"
+        flag = "disable-model-invocation: true\n"
+        for label, flags in dict(set=(flag, "", flag), lifted=(flag, "")).items():
+            with self.subTest(label):
+                # Arrange
+                self.tearDown()
+                self.setUp()
+                adapter = self.home / ".agents/skills/deploy"
+                for value in flags:
+                    write(self.home / ".claude/skills/deploy/SKILL.md", text.format(value))
+                    self.migrate("claude-to-codex")
+                write(adapter / "SKILL.md", (adapter / "SKILL.md").read_text() + "Mine.\n")
+
+                # Act
+                self.twins("rollback")
+
+                # Assert
+                self.assertIn("allow_implicit_invocation: false", (adapter / "agents/openai.yaml").read_text())

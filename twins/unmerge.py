@@ -27,17 +27,32 @@ def is_command_of_twins(command):
     return len(words) == 3 and words[1].endswith(TWINS_BRIDGES)
 
 
+def get_handler_key(event, group, handler):
+    conditions = {key: value for key, value in group.items() if key != "hooks"}
+    return event, json.dumps(conditions, sort_keys=True), json.dumps(handler, sort_keys=True)
+
+
+def find_handlers_of_twins(settings):
+    return {
+        get_handler_key(event, group, handler)
+        for event, groups in settings.get("hooks", {}).items()
+        for group in groups
+        for handler in group.get("hooks", [])
+        if is_command_of_twins(handler.get("command", ""))
+    }
+
+
 def create_hooks_without_bridge(original, written, current):
-    """Take out the commands the apply wrote; one the user changed since is the user's."""
+    """Take out the handlers the apply wrote; one the user changed since, in any part, is the user's."""
     before, now = json.loads(original or EMPTY), json.loads(current)
     if has_bridge(before) or not has_bridge(now):
         return current
-    commands = [command for command in find_commands(json.loads(written or current)) if is_command_of_twins(command)]
+    handlers = find_handlers_of_twins(json.loads(written))
     hooks = {}
     for event, groups in now["hooks"].items():
         kept = []
         for group in groups:
-            own = [handler for handler in group.get("hooks", []) if handler.get("command") in commands]
+            own = [handler for handler in group.get("hooks", []) if get_handler_key(event, group, handler) in handlers]
             rest = [handler for handler in group.get("hooks", []) if handler not in own]
             if rest or not own:
                 kept.append(dict(group, hooks=rest) if own else group)
@@ -164,6 +179,8 @@ def create_clean_text(name, original, written, current):
 
     `written` is what the apply wrote; None for a backup of an older Twins, which cannot be told from the user's edits.
     """
+    if written is None:
+        return current, True
     if name in HOOK_FILES:
         text = create_hooks_without_bridge(
             original,
@@ -171,7 +188,7 @@ def create_clean_text(name, original, written, current):
             current,
         )
         return text, has_bridge(json.loads(text))
-    if name in SERVER_FILES and written is not None:
+    if name in SERVER_FILES:
         create = create_codex_config_without_twins if name == "config.toml" else create_state_without_servers
         return create(
             original,

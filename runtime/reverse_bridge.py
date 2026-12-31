@@ -8,9 +8,8 @@ import re
 import sys
 import tomllib
 
-from hook_runner import call_all
+from hook_runner import call_all, is_runnable
 
-SKIP = ("/twins/bridge.py", "/twins/reverse_bridge.py", "/claude-compat/")
 CONTEXT_EVENTS = {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"}
 BLOCK_EVENTS = {"UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop", "PreCompact"}
 
@@ -102,9 +101,8 @@ def handlers(home, cwd, event_name, payload, problems):
                     group.get("matcher", ""), payload.get("tool_name", ""), problems):
                 continue
             for handler in group.get("hooks", []):
-                command = handler.get("command", "")
-                if not command or handler.get("type", "command") != "command" or any(part in command for part in SKIP):
-                    continue  # A bridge must never call a bridge.
+                if not is_runnable(handler):
+                    continue
                 yield handler
 
 
@@ -136,6 +134,10 @@ def dispatch(home, event_name, event):
         asks += [result["ask"]] if result.get("ask") else []
         denials += [result["deny"]] if result.get("deny") else []
         stops += [result["stop"]] if result.get("stop") else []
+    if stops and event_name in ("Stop", "SubagentStop"):
+        denials = []
+    if event_name == "PreCompact":
+        denials, stops = denials + stops, []
     answer = verdict(event_name, contexts, denials, asks)
     return dict(answer, **{"continue": False, "stopReason": "\n\n".join(stops)}) if stops else answer
 

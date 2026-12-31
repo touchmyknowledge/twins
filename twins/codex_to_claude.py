@@ -30,7 +30,8 @@ def plan_codex_to_claude(home, project=None, copies_env=False):
         [folder / "hooks.json" for folder in (codex, *([project / ".codex"] if project is not None else []))],
         is_bridge_command,
     )
-    for event in config.get("hooks", {}):
+    configs = [config] if project is None else [config, read_config(project / ".codex/config.toml")]
+    for event in sorted({name for item in configs for name, value in item.get("hooks", {}).items() if isinstance(value, list)}):
         plan.skip(f"config.toml hooks.{event}", "the bridge reads hooks.json only; the hook does not run")
     plan_servers(plan, home, config, (codex / "config.toml"))
     if project is not None:

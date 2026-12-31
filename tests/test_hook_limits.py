@@ -1,4 +1,8 @@
 import json
+import os
+import signal
+import subprocess
+import sys
 import time
 
 from helpers import HomeTestCase, build_claude, git_init, write
@@ -35,6 +39,7 @@ class HookLimitTests(HomeTestCase):
             "exit code": dict(command="exit 1"),
             "timeout": dict(command="sleep 20", timeout=1),
             "broken JSON": dict(command="echo {bad}"),
+            "unknown decision": dict(command="""echo '{"hookSpecificOutput": {"permissionDecision": "block"}}'"""),
         }
         for direction in DIRECTIONS:
             for label, failure in failures.items():
@@ -133,6 +138,9 @@ class HookLimitTests(HomeTestCase):
         broken = {
             "no command": dict(type="command"),
             "not UTF-8": dict(type="command", command="printf '\\351'"),
+            "a text as timeout": dict(type="command", command="true", timeout="5"),
+            "a number in args": dict(type="command", command="true", args=[1]),
+            "a list as reason": dict(type="command", command="""echo '{"decision": "block", "reason": ["x"]}'"""),
             "async that reads nothing": {"type": "command", "command": "sleep 3", "async": True},
         }
         for direction in DIRECTIONS:
@@ -148,7 +156,8 @@ class HookLimitTests(HomeTestCase):
                     spent = time.monotonic() - started
 
                     # Assert
-                    self.assertEqual(output["hookSpecificOutput"]["permissionDecisionReason"], "no")
+                    self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
+                    self.assertIn("no", output["hookSpecificOutput"]["permissionDecisionReason"].split("\n"))
                     self.assertLess(spent, 2.5)
 
     def test_a_hook_out_of_time_leaves_no_process(self):
@@ -278,3 +287,146 @@ class HookLimitTests(HomeTestCase):
                 self.assertNotIn(secret, json.dumps(report))
                 self.assertEqual(sum("hooks." in item for item, _ in report["not_migrated"]), 4)
                 self.assertIn("hooks.Notification", " ".join(item for item, _ in other["not_migrated"]))
+
+    def test_an_answer_written_by_a_child_after_the_hook_ended_counts(self):
+        answer = json.dumps(dict(hookSpecificOutput=dict(permissionDecision="deny", permissionDecisionReason="late")))
+        for direction in DIRECTIONS:
+            with self.subTest(direction):
+                # Arrange
+                self.migrate(direction, dict(type="command", command=f"(sleep 0.3; echo '{answer}') &"))
+
+                # Act
+                output = self.run_event(direction)
+
+                # Assert
+                self.assertEqual(output.get("permissionDecisionReason"), "late")
+
+    def test_the_paths_of_claude_are_filled_in_args(self):
+        # Arrange
+        write(self.home / "guard.sh", "echo no >&2; exit 2\n")
+        self.migrate("claude-to-codex", dict(type="command", command="/bin/sh", args=["${CLAUDE_PROJECT_DIR}/guard.sh"]))
+
+        # Act
+        output = self.run_event("claude-to-codex")
+
+        # Assert
+        self.assertEqual(output.get("permissionDecisionReason"), "no")
+
+    def test_a_stop_wins_over_a_request_to_go_on(self):
+        handlers = [dict(type="command", command=f"echo '{text}'") for text in (
+            '{"decision": "block", "reason": "more"}',
+            '{"continue": false, "stopReason": "enough"}',
+        )]
+        for direction in DIRECTIONS:
+            with self.subTest(direction):
+                # Arrange
+                self.migrate(direction, *handlers, event="Stop")
+
+                # Act
+                output = self.run_raw(direction, "Stop")
+
+                # Assert
+                self.assertEqual((output.get("continue"), output.get("decision")), (False, None))
+
+    def test_a_stop_before_a_compaction_is_a_refusal_without_other_fields(self):
+        handlers = [dict(type="command", command=text) for text in (
+            "echo keep the names",
+            """echo '{"continue": false, "stopReason": "enough"}'""",
+        )]
+        expected = {
+            "claude-to-codex": {"continue": False, "stopReason": "enough"},
+            "codex-to-claude": {"decision": "block", "reason": "enough"},
+        }
+        for direction, answer in expected.items():
+            with self.subTest(direction):
+                # Arrange
+                self.migrate(direction, *handlers, event="PreCompact")
+
+                # Act
+                output = self.run_raw(direction, "PreCompact")
+
+                # Assert
+                self.assertEqual(output, answer)
+
+    def test_a_stopped_bridge_takes_its_hooks_along(self):
+        for direction, (_, bridge, _) in DIRECTIONS.items():
+            with self.subTest(direction):
+                # Arrange
+                started, late = self.home / "started", self.home / "late"
+                started.unlink(missing_ok=True)
+                self.migrate(direction, dict(type="command", command=f"touch {started}; sleep 2; touch {late}"))
+                process = subprocess.Popen(
+                    [sys.executable, str(self.home / bridge), "PreToolUse"],
+                    stdin=subprocess.PIPE,
+                    env=dict(os.environ, HOME=str(self.home)),
+                )
+                process.stdin.write(json.dumps(dict(cwd=str(self.home), tool_name="Bash", tool_input={})).encode())
+                process.stdin.close()
+                deadline = time.monotonic() + 15
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+                # Act
+                process.send_signal(signal.SIGTERM)
+                process.wait(10)
+                time.sleep(2.5)
+
+                # Assert
+                self.assertFalse(late.exists())
+
+    def test_a_bridge_named_in_args_is_not_called(self):
+        for direction, (_, bridge, _) in DIRECTIONS.items():
+            with self.subTest(direction):
+                # Arrange
+                mark = self.home / "called"
+                self.migrate(direction, dict(type="command", command="/bin/sh", args=["-c", f"touch {mark} # {self.home / bridge}"]))
+
+                # Act
+                self.run_event(direction)
+
+                # Assert
+                self.assertFalse(mark.exists())
+
+    def test_the_report_sees_what_only_the_project_enables(self):
+        # Arrange
+        build_claude(self.home)
+        project = git_init(self.home / "project")
+        settings = json.loads((self.home / ".claude/settings.json").read_text())
+        plugins = settings.pop("enabledPlugins")
+        write(self.home / ".claude/settings.json", json.dumps(settings))
+        write(project / ".claude/settings.local.json", json.dumps(dict(enabledPlugins=plugins)))
+        hook = {"type": "command", "command": "true", "if": "x", "async": True}
+        path = write(self.home / "plugin-cache/tools/hooks/hooks.json", json.dumps(dict(hooks=dict(Stop=[dict(hooks=[hook])]))))
+        write(self.home / ".codex/config.toml", '[hooks.state."x"]\ntrusted_hash = "y"\n')
+        write(project / ".codex/config.toml", '[[hooks.Stop]]\nmatcher = "x"\n')
+        reports = {}
+
+        # Act
+        for direction in DIRECTIONS:
+            _, reports[direction] = self.twins(
+                "migrate",
+                direction,
+                "--project",
+                str(project),
+            )
+
+        # Assert
+        items = {direction: [item for item, _ in report["not_migrated"]] for direction, report in reports.items()}
+        for part in ("if", "async"):
+            self.assertIn(f"{path} hooks.Stop: {part}", items["claude-to-codex"])
+        self.assertIn("config.toml hooks.Stop", items["codex-to-claude"])
+        self.assertNotIn("config.toml hooks.state", items["codex-to-claude"])
+
+    def test_a_hook_file_of_an_odd_shape_is_named_and_does_not_stop_the_migration(self):
+        for hooks in ([], dict(Stop=dict()), dict(Stop=[7])):
+            with self.subTest(str(hooks)):
+                # Arrange
+                build_claude(self.home)
+                path = write(self.home / "plugin-cache/tools/hooks/hooks.json", json.dumps(dict(hooks=hooks)))
+
+                # Act
+                code, report = self.twins("migrate", "claude-to-codex")
+
+                # Assert
+                self.assertEqual(code, 0, self.last_stderr)
+                self.assertEqual(hooks == dict(Stop=dict()), str(path) not in [item for item, _ in report["not_migrated"]])

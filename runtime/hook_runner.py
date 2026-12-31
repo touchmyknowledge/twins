@@ -1,6 +1,7 @@
 """Run the hooks of one event the way both clients do; shared by the two bridges of Twins."""
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,10 @@ import time
 DEFAULT_TIMEOUT = 600
 MAX_AT_ONCE = 32
 NEVER_BLOCKED = ("Stop", "SubagentStop", "SessionEnd")
-REFUSED_BY_STOP = ("PreToolUse", "PostToolUse", "UserPromptSubmit")
+REFUSED_BY_STOP = ("PreToolUse", "UserPromptSubmit")
+DECISIONS = (None, "allow", "deny", "ask", "defer")
+BRIDGES = ("/twins/bridge.py", "/twins/reverse_bridge.py", "/claude-compat/")
+running = set()
 
 
 def get_time_limit(event_name):
@@ -31,9 +35,45 @@ def get_hook_name(command):
     return "inline hook"
 
 
-def get_argv(handler):
+def is_runnable(handler):
+    """A command that is not a bridge of Twins itself: a bridge must never call a bridge."""
     args = handler.get("args")
-    return [handler["command"], *args] if isinstance(args, list) else ["/bin/bash", "-c", handler["command"]]
+    words = [handler.get("command"), *(args if isinstance(args, list) else [])]
+    is_bridge = any(part in str(word) for word in words for part in BRIDGES)
+    return handler.get("type", "command") == "command" and bool(handler.get("command")) and not is_bridge
+
+
+def get_argv(handler, env):
+    """A shell gets the command as it is; with `args` there is no shell, so the paths of Claude are filled here."""
+    args = handler.get("args")
+    if not isinstance(args, list):
+        return ["/bin/bash", "-c", handler["command"]]
+    argv = [handler["command"], *args]
+    for name in ("CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR"):
+        if env and name in env:
+            argv = [word.replace(f"${{{name}}}", env[name]) for word in argv]
+    return argv
+
+
+def stop_group(pid):
+    with contextlib.suppress(OSError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def stop_all(number, _):
+    """The client stopped the bridge: its hooks must not go on without it."""
+    for pid in list(running):
+        stop_group(pid)
+    os._exit(128 + number)
+
+
+def wait_for_writers(pid):
+    """A child can still write the answer after the hook itself has ended, for example `tee`."""
+    deadline = time.monotonic() + 1
+    with contextlib.suppress(OSError):
+        while time.monotonic() < deadline:
+            os.killpg(pid, 0)
+            time.sleep(0.01)
 
 
 def run(argv, text, cwd, env, timeout):
@@ -50,12 +90,16 @@ def run(argv, text, cwd, env, timeout):
             env=env,
             start_new_session=True,
         )
+        running.add(process.pid)
         try:
             code = process.wait(timeout)
+            wait_for_writers(process.pid)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            stop_group(process.pid)
             process.wait()
             raise
+        finally:
+            running.discard(process.pid)
         texts = []
         for file in (stdout, stderr):
             file.seek(0)
@@ -79,48 +123,57 @@ def start_async(argv, text, cwd, env, timeout):
         )
 
 
+def get_handler_name(handler):
+    args = handler.get("args")
+    return get_hook_name(" ".join(map(str, [handler.get("command"), *(args if isinstance(args, list) else [])])))
+
+
+def get_failure(client, event_name, handler, text):
+    message = f"{client} hook {get_handler_name(handler)} {text}"
+    if handler.get("onFailure") == "block" and event_name not in NEVER_BLOCKED:
+        return {"deny": message + ", and it must block then."}
+    return {"context": message + "."}
+
+
 def call_hook(client, event_name, handler, payload, env, time_left):
     """One of: {"deny"}, {"ask"}, {"stop"}, {"context"}, {"updatedInput"}, for a `handler` of `client`."""
-    name = get_hook_name(" ".join(get_argv(handler)))
-    must_block = handler.get("onFailure") == "block" and event_name not in NEVER_BLOCKED
-
-    def get_failure(text):
-        message = f"{client} hook {name} {text}"
-        return {"deny": message + ", and it must block then."} if must_block else {"context": message + "."}
-
     default = 30 if client == "Claude" and event_name == "UserPromptSubmit" else DEFAULT_TIMEOUT
-    timeout = min(handler.get("timeout", default), time_left)
-    job = (get_argv(handler), json.dumps(payload), payload.get("cwd") or None, env)
-    if timeout <= 0:
-        return get_failure("did not run: no time left")
-    try:
-        if handler.get("async") and event_name != "SessionEnd":
-            start_async(*job, timeout)
-            return {}
-        code, stdout, stderr = run(*job, timeout)
-    except Exception as error:
-        return get_failure(f"did not finish: {type(error).__name__}")
+    timeout = handler.get("timeout") or default
+    job = (get_argv(handler, env), json.dumps(payload), payload.get("cwd") or None, env)
+    if handler.get("async") and event_name != "SessionEnd":
+        start_async(*job, handler.get("timeout") or DEFAULT_TIMEOUT)
+        return {}
+    if time_left <= 0:
+        return get_failure(client, event_name, handler, "did not run: no time left")
+    code, stdout, stderr = run(*job, min(timeout, time_left))
     if code == 2:
-        return {"deny": stderr or stdout or f"{client} hook {name} refused."}
+        return {"deny": stderr or stdout or f"{client} hook {get_handler_name(handler)} refused."}
     if code != 0:
-        return get_failure(f"exited with code {code}")
+        return get_failure(client, event_name, handler, f"exited with code {code}")
     try:
         output = json.loads(stdout or "{}")
     except ValueError:
-        return get_failure("answered with broken JSON") if stdout.startswith("{") else {"context": stdout}
+        if stdout.startswith("{"):
+            return get_failure(client, event_name, handler, "answered with broken JSON")
+        return {"context": stdout}
     if not isinstance(output, dict):
         return {"context": stdout}
-    return read_answer(client, event_name, name, output)
+    answer = read_answer(event_name, f"{client} hook {get_handler_name(handler)}", output)
+    return answer or get_failure(client, event_name, handler, "gave an answer that is not valid")
 
 
-def read_answer(client, event_name, name, output):
-    specific = output.get("hookSpecificOutput")
-    specific = specific if isinstance(specific, dict) else {}
-    reason = specific.get("permissionDecisionReason") or output.get("reason") or f"{client} hook {name} refused."
+def read_answer(event_name, name, output):
+    """The answer of a hook, or None when its decision is not one the clients know."""
+    specific = output.get("hookSpecificOutput") or {}
+    if not isinstance(specific, dict) or specific.get("permissionDecision") not in DECISIONS:
+        return None
+    if output.get("decision") not in (None, "block", "approve"):
+        return None
+    reason = str(specific.get("permissionDecisionReason") or output.get("reason") or f"{name} refused.")
     decision = specific.get("permissionDecision")
-    context = specific.get("additionalContext", "")
-    if output.get("continue") is False and event_name not in NEVER_BLOCKED:
-        text = output.get("stopReason") or f"{client} hook {name} stopped the session."
+    context = str(specific.get("additionalContext") or "")
+    if output.get("continue") is False and event_name != "SessionEnd":
+        text = str(output.get("stopReason") or f"{name} stopped the session.")
         return {"deny" if event_name in REFUSED_BY_STOP else "stop": text, "context": context}
     if decision == "deny" or output.get("decision") == "block":
         return {"deny": reason}
@@ -135,14 +188,20 @@ def call_all(client, event_name, jobs):
 
     def call(job):
         handler, payload, env = job
-        return call_hook(
-            client,
-            event_name,
-            handler,
-            payload,
-            env,
-            deadline - time.monotonic(),
-        )
+        try:
+            return call_hook(
+                client,
+                event_name,
+                handler,
+                payload,
+                env,
+                deadline - time.monotonic(),
+            )
+        except Exception as error:
+            return get_failure(client, event_name, handler, f"did not finish: {type(error).__name__}")
+
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, stop_all)
 
     with ThreadPoolExecutor(MAX_AT_ONCE) as pool:
         return list(pool.map(call, jobs))

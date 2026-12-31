@@ -119,7 +119,7 @@ class SecretTests(HomeTestCase):
                 output = json.dumps(self.run_hook(self.home / bridge, "PreToolUse", event))
 
                 # Assert
-                self.assertIn("guard.sh exited with code 3" if "codex" == direction[-5:] else "code 3: guard.sh", output)
+                self.assertIn("guard.sh exited with code 3", output)
                 self.assertNotIn(SECRET, output)
 
     def test_a_script_inside_a_compound_command_names_the_hook(self):

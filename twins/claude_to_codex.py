@@ -5,12 +5,12 @@ import tomllib
 
 from twins import mcp
 from twins.codex_servers import CodexServers
-from twins.hooks import report_unsupported, with_bridge
+from twins.hooks import report_hook_files, with_bridge
 from twins.plan import FALLBACK, MARKER, RUNTIME, Plan, codex_home, is_bridge_command, load_runtime_shared, read_json
 from twins.skills import codex_adapter, command_adapter, get_policy_path, is_adapter, is_own_policy, plan_codex_adapter, plan_exclude
 
 PATH_TOOLS = ("Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "WebFetch")
-RUNTIME_FILES = ("bridge.py", "shared.py", "workflow.mjs", "INSTRUCTIONS.md")
+RUNTIME_FILES = ("bridge.py", "hook_runner.py", "shared.py", "workflow.mjs", "INSTRUCTIONS.md")
 
 
 def plan_claude_to_codex(home, project=None, copies_env=False):
@@ -31,10 +31,12 @@ def plan_claude_to_codex(home, project=None, copies_env=False):
     )
     plan_skills(plan, home, settings, project)
     plan_hooks(plan, codex / "hooks.json", codex / "twins/bridge.py")
-    report_unsupported(
+    files = [claude / "settings.json"]
+    if project is not None:
+        files += [project / ".claude/settings.json", project / ".claude/settings.local.json"]
+    report_hook_files(
         plan,
-        claude / "settings.json",
-        settings,
+        files,
         is_bridge_command,
     )
     report_permissions(plan, claude, project)
@@ -111,10 +113,9 @@ def plan_skills(plan, home, settings, project):
         for source in sorted((root / "skills").glob("*/SKILL.md")):
             plan_codex_adapter(plan, target / (prefix + source.parent.name) / "SKILL.md", source, codex_adapter)
         report_files(plan, root / "commands", "plugin command")
-        report_unsupported(
+        report_hook_files(
             plan,
-            f"plugin {identifier}",
-            read_json(root / "hooks/hooks.json", {}),
+            [root / "hooks/hooks.json"],
             is_bridge_command,
         )
     for command in sorted((claude / "commands").glob("*.md")):

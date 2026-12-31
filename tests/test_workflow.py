@@ -11,7 +11,7 @@ RUNNER = REPO / "runtime/workflow.mjs"
 # It joins messages that wait together, as Claude can. A file hold-STAGE-N makes worker N wait at a stage
 # until so many workers have started; a wait that runs out is logged as late.
 FAKE_CLAUDE = """
-import json, os, pathlib, select, sys, time
+import atexit, json, os, pathlib, select, sys, time
 home, stdin = pathlib.Path(os.environ["HOME"]), open(0, "rb", buffering=0)
 def log(text, name="events.log"):
     with (home / name).open("a") as file:
@@ -31,10 +31,11 @@ def hold(stage):
             return log(f"late {stage} {number}")
         time.sleep(0.01)
 def answer(text, **more):
-    event = dict(type="result", is_error=False, result=text, usage=dict(turn=text[:9]), **more)
+    event = dict(type="result", is_error=False, num_turns=1, result=text, usage=dict(turn=text[:9]), **more)
     line = json.dumps(event, ensure_ascii=False).encode() + b"\\n"
     if not has("split") or line.isascii():
-        os.write(1, line) if len(line) < 9999 else print(line.decode(), end="", flush=True)
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
         return
     middle = next(place for place, byte in enumerate(line) if byte > 127) + 1
     os.write(1, line[:middle])
@@ -50,6 +51,7 @@ while True:
 model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
 (home / f"argv-{number}").write_text(json.dumps(sys.argv[1:]))
 log(f"start {number} {model}")
+atexit.register(log, f"end {number}")
 (home / f"warmup-{number}").write_text(read())
 if has("crash"):
     sys.exit(1)
@@ -62,6 +64,10 @@ if has("cold"):
     print(json.dumps(dict(type="result", is_error=True, result="limit")), flush=True)
     stdin.read()
     sys.exit(0)
+if has("refused"):
+    print(json.dumps(dict(type="result", is_error=False, num_turns=0, result="")), flush=True)
+    stdin.read()
+    sys.exit(0)
 answer("ready")
 if has("single"):
     sys.exit(0)
@@ -72,9 +78,12 @@ if has("fail-" + task):
 hold("end")
 if has("large-step"):
     print(json.dumps(dict(type="user", text="x" * 21 * 1024 * 1024)), flush=True)
-answer("x" * 21 * 1024 * 1024 if has("large-answer") else "done " + task)
-if has("notify"):
-    answer("a background command ended", origin=dict(kind="task-notification"))
+answer("x" * 21 * 1024 * 1024 if has("large-answer") else "done " + task,
+       **(json.loads((home / "answer").read_text()) if has("answer") else {}))
+for name, kind in (("notify", "task-notification"), ("peer", "peer")):
+    if has(name):
+        more = json.loads((home / name).read_text())
+        answer("later " + task, origin=dict(kind=kind), **more)
 """
 SCRIPT = """const names = args.split(',');
 const out = await parallel(names.map(name => () => agent(name)));
@@ -96,14 +105,14 @@ class WorkflowTests(HomeTestCase):
         os.chmod(self.claude, 0o755)
         self.script = write(self.home / "flows/review.js", SCRIPT)
 
-    def run_workflow(self, names, output, resume=None, parallel="1", extra=()):
+    def run_workflow(self, names, output, resume=None, parallel="1", cache="5m"):
         command = ["node", str(RUNNER), "--script", str(self.script), "--args", names,
                    "--output", str(self.home / output / "result.json"), "--max-parallel", parallel,
                    "--claude", str(self.claude), "--python", sys.executable,
-                   "--managed-mcp", str(self.home / "managed-mcp.json"), *extra]
+                   "--managed-mcp", str(self.home / "managed-mcp.json")]
         if resume:
             command += ["--resume-from", str(self.home / resume)]
-        env = dict(os.environ, HOME=str(self.home))
+        env = dict(os.environ, HOME=str(self.home), CLAUDE_CODE_PROMPT_CACHE_TTL=cache)
         return subprocess.run(command, cwd=self.repo, capture_output=True, text=True, env=env, timeout=60)
 
     def run_record(self, output):
@@ -112,28 +121,31 @@ class WorkflowTests(HomeTestCase):
     def calls(self):
         return (self.home / "calls.log").read_text().split()
 
-    def events(self):
+    def get_events(self):
         return (self.home / "events.log").read_text().splitlines()
 
-    def starts(self):
-        return [event for event in self.events() if event.startswith("start")]
+    def get_starts(self):
+        return [event for event in self.get_events() if event.startswith("start")]
 
-    def late(self):
-        return [event for event in self.events() if event.startswith("late")]
+    def get_late(self):
+        return [event for event in self.get_events() if event.startswith("late")]
 
-    def argv(self, number):
+    def get_argv(self, number):
         return json.loads((self.home / f"argv-{number}").read_text())
 
     def test_the_task_goes_after_a_first_turn_that_is_the_same_for_all(self):
+        # Arrange
+        names = "a,b"
+
         # Act
-        result = self.run_workflow("a,b", "out1")
+        result = self.run_workflow(names, "out1")
 
         # Assert
         self.assertEqual(result.returncode, 0, result.stderr)
         warmups = [(self.home / f"warmup-{number}").read_text() for number in (1, 2)]
         self.assertEqual(warmups[0], warmups[1])
         self.assertIn("next message", warmups[0])
-        self.assertEqual(self.argv(1), self.argv(2))
+        self.assertEqual(self.get_argv(1), self.get_argv(2))
         saved = json.loads((self.home / "out1/001.json").read_text())
         self.assertEqual((saved["result"], saved["warmup_usage"]), ("done a", {"turn": "ready"}))
 
@@ -149,7 +161,7 @@ class WorkflowTests(HomeTestCase):
 
                 # Assert
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual("--strict-mcp-config" in self.argv(2 if managed else 1), not managed)
+                self.assertEqual("--strict-mcp-config" in self.get_argv(2 if managed else 1), not managed)
 
     def test_equal_workers_start_only_after_the_warm_up_of_the_first(self):
         # Arrange
@@ -160,7 +172,7 @@ class WorkflowTests(HomeTestCase):
 
         # Assert
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.events()[:3], ["start 1 default", "late warm 1", "warm 1"])
+        self.assertEqual(self.get_events()[:3], ["start 1 default", "late warm 1", "warm 1"])
 
     def test_equal_workers_run_together_after_the_warm_up(self):
         # Arrange
@@ -172,7 +184,7 @@ class WorkflowTests(HomeTestCase):
 
         # Assert
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.late(), [])
+        self.assertEqual(self.get_late(), [])
 
     def test_a_worker_that_waits_for_a_warm_up_leaves_its_place_to_another(self):
         # Arrange
@@ -184,8 +196,8 @@ class WorkflowTests(HomeTestCase):
 
         # Assert
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.late(), [])
-        self.assertEqual({start[-1] for start in self.starts()[:2]}, {"x", "y"})
+        self.assertEqual(self.get_late(), [])
+        self.assertEqual({start[-1] for start in self.get_starts()[:2]}, {"x", "y"})
 
     def test_no_more_workers_run_at_once_than_allowed(self):
         # Arrange
@@ -198,10 +210,12 @@ class WorkflowTests(HomeTestCase):
 
         # Assert
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(sorted(self.late()), ["late warm 1", "late warm 2"])
+        events = self.get_events()
+        third = events.index(self.get_starts()[2])
+        self.assertTrue([event for event in events[:third] if event.startswith("end")], events)
 
     def test_a_group_warms_up_again_only_when_the_cache_is_too_old(self):
-        for lifetime, late in (("60000", []), ("0", ["late warm 2"])):
+        for lifetime, late in (("5m", []), ("0m", ["late warm 2"])):
             with self.subTest(lifetime=lifetime):
                 # Arrange
                 for path in [*self.home.glob("worker-*"), self.home / "events.log"]:
@@ -211,14 +225,59 @@ class WorkflowTests(HomeTestCase):
                 write(self.home / "hold-warm-2", "3 0.7" if late else "3 10")
 
                 # Act
-                result = self.run_workflow("b,c", f"out-{lifetime}", parallel="2", extra=("--cache-ms", lifetime))
+                result = self.run_workflow("b,c", f"out-{lifetime}", parallel="2", cache=lifetime)
 
                 # Assert
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.late(), late)
+                self.assertEqual(self.get_late(), late)
+
+    def test_a_worker_that_ends_does_not_end_the_warm_up_of_another(self):
+        # Arrange: the first ends while the second warms up
+        write(self.home / "hold-end-1", "2 10")
+        write(self.home / "hold-warm-2", "3 0.7")
+
+        # Act
+        result = self.run_workflow("a,b,c", "out1", parallel="2", cache="0m")
+
+        # Assert
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.get_late(), ["late warm 2"])
+
+    def test_an_agent_that_gets_its_place_during_a_stop_does_not_start(self):
+        # Arrange
+        write(self.script, "Promise.resolve().then(() => agent('a')).catch(() => {}); throw new Error('stop');\n")
+
+        # Act
+        result = self.run_workflow("-", "out1")
+
+        # Assert
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.home / "events.log").exists())
+
+    def test_the_last_answer_counts_after_a_background_command(self):
+        filled = {"code": "42"}
+        for name, first, later, expected in (
+            ("plain", None, {}, "later a"),
+            ("schema", {"code": ""}, {"structured_output": filled}, filled),
+            ("remark", filled, {}, filled),
+        ):
+            with self.subTest(name):
+                # Arrange
+                config = "" if name == "plain" else ", { schema: { type: 'object' } }"
+                write(self.script, SCRIPT.replace("agent(name)", f"agent(name{config})"))
+                write(self.home / "answer", json.dumps({"structured_output": first, "total_cost_usd": 1}))
+                write(self.home / "notify", json.dumps(dict(later, total_cost_usd=3)))
+
+                # Act
+                result = self.run_workflow("a", f"out-{name}")
+
+                # Assert
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads((self.home / f"out-{name}/result.json").read_text()), {"out": [expected]})
+                self.assertEqual(json.loads((self.home / f"out-{name}/001.json").read_text())["total_cost_usd"], 3)
 
     def test_a_first_worker_that_fails_ends_the_run_before_the_others_start(self):
-        for failure, message in (("crash", "exit 1"), ("cold", "warm-up failed")):
+        for failure, message in (("crash", "exit 1"), ("cold", "warm-up failed"), ("refused", "warm-up failed")):
             with self.subTest(failure):
                 # Arrange
                 (self.home / "events.log").unlink(missing_ok=True)
@@ -231,7 +290,7 @@ class WorkflowTests(HomeTestCase):
                 # Assert
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
-                self.assertEqual(len(self.starts()), 1)
+                self.assertEqual(len(self.get_starts()), 1)
                 self.assertFalse((self.home / "calls.log").exists())
                 self.assertFalse(self.run_record(f"out-{failure}")["complete"])
 
@@ -250,10 +309,10 @@ class WorkflowTests(HomeTestCase):
                 self.assertIn(message, result.stderr)
 
     def test_other_output_of_a_worker_does_not_change_its_answer(self):
-        for case in ("notify", "large-step", "split"):
+        for case in ("peer", "large-step", "split"):
             with self.subTest(case):
                 # Arrange
-                write(self.home / case, "")
+                write(self.home / case, "{}")
 
                 # Act
                 result = self.run_workflow("жук", f"out-{case}")

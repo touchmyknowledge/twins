@@ -24,7 +24,9 @@ const reservedName = name => name === 'attempt.json' || name === 'run.json' || /
 if (reservedName(path.basename(run))) throw new Error('Use an output filename such as result.json');
 const maximum = Number(options['max-parallel'] || 4);
 if (!Number.isInteger(maximum) || maximum < 1 || maximum > 8) throw new Error('max-parallel must be 1..8');
-const cacheLifetime = Number(options['cache-ms'] || 5 * 60 * 1000);
+const cacheTTL = process.env.CLAUDE_CODE_PROMPT_CACHE_TTL || '5m';
+const [, cacheAmount, cacheUnit] = /^(\d+)([mh])$/.exec(cacheTTL) ?? [cacheTTL, 5, 'm'];
+const cacheLifetime = cacheAmount * (cacheUnit === 'h' ? 60 : 1) * 60 * 1000;
 // Claude refuses --strict-mcp-config when the administrator has set the MCP servers.
 const managedServers = options['managed-mcp'] ? [options['managed-mcp']]
   : ['/Library/Application Support/ClaudeCode/managed-mcp.json', '/etc/claude-code/managed-mcp.json'];
@@ -177,14 +179,20 @@ async function takePlace(key) {
   running++;
   if (Date.now() - (lastUsed.get(key) ?? -Infinity) < cacheLifetime) return () => {};
   warming.add(key);
-  return () => { if (warming.delete(key)) wakeAll(); };
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    warming.delete(key);
+    wakeAll();
+  };
 }
 function runWorker(label, args, prompt, endWarmup) {
   return new Promise((resolve, reject) => {
     const child = spawn(options.claude || 'claude', args, { detached: true,
-      env: { CLAUDE_CODE_PROMPT_CACHE_TTL: '5m', ...process.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+      env: { ...process.env, CLAUDE_CODE_PROMPT_CACHE_TTL: cacheTTL }, stdio: ['pipe', 'pipe', 'pipe'] });
     children.add(child);
-    let rest = '', stderr = '', warmup = null, answer = null;
+    let rest = '', stderr = '', warmup = null, answer = null, last = null;
     const fail = message => {
       try { process.kill(-child.pid, 'SIGKILL'); } catch {}
       reject(new Error(message));
@@ -193,11 +201,18 @@ function runWorker(label, args, prompt, endWarmup) {
     const send = text => child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n');
     const readLine = line => {
       const event = parseEvent(line);
-      // The end of a background command of the worker gives a result of its own; it is not the answer.
-      if (event?.type !== 'result' || event.origin?.kind === 'task-notification') return;
+      // A message of another session gives a result too; it is not an answer to the task.
+      if (event?.type !== 'result' || event.origin?.kind === 'peer') return;
       if (line.length > MAX_ANSWER) { fail('Worker output exceeded limit: ' + label); return; }
-      if (warmup) { answer = event; return; }
-      if (event.is_error) { fail(label + ': warm-up failed: ' + line); return; }
+      if (warmup) {
+        // After a background command ends, Claude goes on and answers again: the last answer counts,
+        // but a short remark must not replace one that fills the schema.
+        if (event.structured_output || !answer?.structured_output) answer = event;
+        last = event;
+        return;
+      }
+      // No turns: a hook refused the message and nothing went to the model.
+      if (event.is_error || event.num_turns === 0) { fail(label + ': warm-up failed: ' + line); return; }
       warmup = event;
       endWarmup();
       // Not earlier: Claude can join messages that wait together into one turn with one result.
@@ -219,7 +234,8 @@ function runWorker(label, args, prompt, endWarmup) {
       if (code !== 0) { reject(new Error(label + ': exit ' + code + '\n' + stderr)); return; }
       if (rest) readLine(rest);
       if (!answer) { reject(new Error(label + ': invalid result: no answer to the task')); return; }
-      resolve({ ...answer, warmup_usage: warmup.usage });
+      // The costs are sums of the whole process, so the last result has them all.
+      resolve({ ...answer, total_cost_usd: last.total_cost_usd, modelUsage: last.modelUsage, warmup_usage: warmup.usage });
     });
     child.stdin.on('error', () => {});
     send(WARMUP);
@@ -257,10 +273,10 @@ async function runAgent(number, prompt, config) {
       return data;
     }
     endWarmup = await takePlace(key);
+    if (stopped) throw new Error('Workflow stopped');
     entry.started = new Date().toISOString();
     log('Started: ' + label);
     const response = await runWorker(label, args, prompt, () => { lastUsed.set(key, Date.now()); endWarmup(); });
-    lastUsed.set(key, Date.now());
     let data;
     try {
       data = structuredResult(response, Boolean(config.schema));

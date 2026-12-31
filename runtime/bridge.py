@@ -16,7 +16,8 @@ from hook_runner import call_all, is_runnable
 from shared import memory_folders, plugin_root, trusted_project
 
 HERE = Path(__file__).resolve().parent
-SESSION_START_LIMIT = 40000
+# additionalContextLimit of SessionStart (twins/hooks.py) is in tokens, and Codex counts 4 bytes as one.
+SESSION_START_BYTES = 40000 * 4
 NOTED = "noted reads"
 FILE_ERRORS = (OSError, ValueError, RuntimeError)
 BLOCK_EVENTS = {"UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop"}
@@ -306,8 +307,12 @@ def record_rule_reads(home, event, noted):
         change_state(home, event, lambda data: data.update(read))
 
 
-def start_context(home, event):
-    """Pack whole rules while they fit the SessionStart context limit; list the rest by path."""
+def get_size(texts):
+    return sum(len(text.encode()) + 2 for text in texts)
+
+
+def start_context(home, event, room):
+    """Pack whole rules while they fit into `room` bytes; list the rest by path."""
     cwd = event.get("cwd", os.getcwd())
     state = state_file(home, event)
     if state.exists():
@@ -322,14 +327,14 @@ def start_context(home, event):
             + ". Read MEMORY.md there and re-check changeable facts before acting on them.")
     rules = rule_paths(home, cwd)
     overflow_header = "Read these Claude rules in full:\n"
-    reserve = len(overflow_header) + sum(len(str(path)) + 1 for path in rules) + 2
-    total = sum(len(text) + 2 for text in fixed) + reserve
+    total = get_size(fixed) + get_size([overflow_header, *map(str, rules)])
     packed, overflow = [], []
     for path in rules:
         text = f"Claude rules from {path}:\n{path.read_text()}"
-        if total + len(text) + 2 <= SESSION_START_LIMIT:
+        with_rule = total + get_size([text]) - get_size([str(path)])
+        if with_rule <= room:
             packed.append(text)
-            total += len(text) + 2
+            total = with_rule
         else:
             overflow.append(str(path))
     if overflow:
@@ -341,8 +346,6 @@ def dispatch(home, event_name, event):
     native = dict(event)
     event = dict(event, session_id="codex-" + safe_id(event.get("session_id")), hook_event_name=event_name)
     contexts, denials = [], []
-    if event_name == "SessionStart":
-        contexts.extend(start_context(home, native))
     if event_name == "PreToolUse" and event.get("tool_name") == "apply_patch":
         missing = rule_context(home, native)
         if missing:
@@ -370,6 +373,9 @@ def dispatch(home, event_name, event):
         # Codex has no `ask` or `defer`; passing it through silently would bypass the guard.
         denials += [result[key] for key in ("deny", "ask") if result.get(key)]
         updated = result.get("updatedInput") or updated
+    if event_name == "SessionStart":
+        taken = get_size(filter(None, [*contexts, *denials]))
+        contexts = start_context(home, native, SESSION_START_BYTES - taken) + contexts
     reason = "\n\n".join(denials)
     if stops and event_name in ("Stop", "SubagentStop"):
         return {"continue": False, "stopReason": "\n\n".join(stops)}

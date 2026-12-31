@@ -6,8 +6,33 @@ import tomllib
 
 from twins.access import LIMIT_KEYS
 
-COMMON = {"command", "args", "env", "url"}
+COMMON = {"command", "args", "env", "env_vars", "url"}
+PLACEHOLDER = re.compile(r"\$\{[^}]*\}")
 TAG = "# twins-managed mcp_servers "
+
+
+def has_placeholder(value):
+    if isinstance(value, list):
+        return any(has_placeholder(item) for item in value)
+    return isinstance(value, str) and PLACEHOLDER.search(value) is not None
+
+
+def split_env(env):
+    """(names passed on by reference, the other variables): `X: ${X}` is `env_vars` in Codex."""
+    names = [name for name, value in env.items() if value == f"${{{name}}}"]
+    return names, {name: value for name, value in env.items() if name not in names}
+
+
+def find_copied_env(server):
+    """The variables of a server entry whose value itself would be written."""
+    env = server.get("env")
+    return sorted(name for name, value in env.items() if value != f"${{{name}}}") if isinstance(env, dict) else []
+
+
+def get_copy_refusal(server):
+    names = ", ".join(find_copied_env(server))
+    return (f"its env holds the values of {names}; not copied. Write each as a reference to a variable of the "
+            "same name, or run with --copy-env")
 
 
 def claude_to_codex(server):
@@ -27,6 +52,15 @@ def claude_to_codex(server):
     for key in ("args", "env"):
         if key in server and kind == "stdio":
             entry[key] = server[key]
+    if isinstance(entry.get("env"), dict):
+        names, entry["env"] = split_env(entry["env"])
+        if names:
+            entry["env_vars"] = names
+    texts = [entry.get("command"), entry.get("args"), entry.get("url")]
+    if isinstance(entry.get("env"), dict):
+        texts += entry["env"].values()
+    if any(has_placeholder(text) for text in texts):
+        return None, ["it has a ${...} that Codex does not fill"]
     return without_empty_env(entry), unknown
 
 
@@ -43,6 +77,14 @@ def codex_to_claude(server):
     if isinstance(server.get("command"), str):
         entry = {"type": "stdio", "command": server["command"]}
         entry.update({key: server[key] for key in ("args", "env") if key in server})
+        texts = [entry["command"], entry.get("args"), *entry.get("env", {}).values()]
+        if any(has_placeholder(text) for text in texts):
+            return None, ["it has a ${...} that Codex takes literally and Claude would fill"]
+        names = server.get("env_vars", [])
+        if not all(isinstance(name, str) for name in names):
+            return None, ["env_vars with a source have no Claude equivalent"]
+        if names:
+            entry["env"] = dict({name: f"${{{name}}}" for name in names}, **entry.get("env", {}))
         return without_empty_env(entry), unknown
     if isinstance(server.get("url"), str):
         return {"type": "http", "url": server["url"]}, unknown
@@ -85,7 +127,7 @@ def toml_table(name, entry):
     """Render one managed table and prove that it parses back to `entry`."""
     key = toml_key(name)
     lines = [get_tag(name).rstrip("\n"), f"[mcp_servers.{key}]"]
-    lines += [f"{field} = {toml_value(field, entry[field])}" for field in ("command", "args", "url") if field in entry]
+    lines += [f"{field} = {toml_value(field, entry[field])}" for field in ("command", "args", "env_vars", "url") if field in entry]
     lines += [f"{field} = {get_limit_value(field, entry[field])}" for field in LIMIT_KEYS if field in entry]
     env = entry.get("env") or {}
     if not isinstance(env, dict):

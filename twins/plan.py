@@ -74,6 +74,7 @@ class Plan:
         self.notes = []
         self.infrastructure = set()
         self.private = set()
+        self.copies_env = False
 
     def current_text(self, path):
         if path in self.writes:

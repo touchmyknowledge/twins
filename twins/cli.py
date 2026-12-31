@@ -19,6 +19,7 @@ def create_parser():
     migrate.add_argument("direction", choices=sorted(PLANNERS))
     migrate.add_argument("--apply", action="store_true", help="write the changes (default: preview only)")
     migrate.add_argument("--project", type=Path, help="also link this repository's skills and instructions")
+    migrate.add_argument("--copy-env", action="store_true", help="also copy the values in the env of MCP servers")
     migrate.add_argument("--home", type=Path, help="home folder to migrate (default: yours)")
     migrate.add_argument("--json", action="store_true", help="print the report as JSON")
     restore = commands.add_parser("rollback", help="restore the files of the latest or a named apply")
@@ -56,7 +57,7 @@ def run_migrate(args, home):
         print(f"twins: project folder not found: {project}", file=sys.stderr)
         return 2
     try:
-        plan = PLANNERS[args.direction](home, project)
+        plan = PLANNERS[args.direction](home, project, args.copy_env)
     except (ValueError, OSError) as error:
         print(f"twins: nothing was changed: {error}", file=sys.stderr)
         return 2

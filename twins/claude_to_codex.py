@@ -13,8 +13,9 @@ PATH_TOOLS = ("Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "WebFetch
 RUNTIME_FILES = ("bridge.py", "shared.py", "workflow.mjs", "INSTRUCTIONS.md")
 
 
-def plan_claude_to_codex(home, project=None):
+def plan_claude_to_codex(home, project=None, copies_env=False):
     plan = Plan(home, "claude-to-codex")
+    plan.copies_env = copies_env
     claude, codex = home / ".claude", codex_home(home)
     settings = read_json(claude / "settings.json", {})
     plan_instructions(plan, claude / "CLAUDE.md", codex / "AGENTS.md")

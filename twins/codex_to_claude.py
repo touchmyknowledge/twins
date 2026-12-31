@@ -12,8 +12,9 @@ PERMISSION_KEYS = ("approval_policy", "approvals_reviewer", "sandbox_mode", "san
                    "default_permissions", "permissions")
 
 
-def plan_codex_to_claude(home, project=None):
+def plan_codex_to_claude(home, project=None, copies_env=False):
     plan = Plan(home, "codex-to-claude")
+    plan.copies_env = copies_env
     claude, codex = home / ".claude", codex_home(home)
     config = read_config(codex / "config.toml")
     plan_instructions(plan, codex / "AGENTS.md", claude / "CLAUDE.md")
@@ -115,6 +116,9 @@ def plan_servers(plan, home, config, config_path):
             continue
         if name in servers:
             plan.in_place.add(f"mcp:{name}")
+            continue
+        if mcp.find_copied_env(entry) and not plan.copies_env:
+            plan.skip(f"MCP server {name}", mcp.get_copy_refusal(entry))
             continue
         servers[name] = entry
     if servers != data.get("mcpServers", {}):

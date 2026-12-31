@@ -89,11 +89,12 @@ class CodexServers:
 
     def migrate_server(self, name, server):
         entry, unknown = mcp.claude_to_codex(server)
+        if entry is None:
+            self.stop(name, "; ".join(unknown) + "; not migrated")
+            return
         for key in unknown:
             self.plan.skip(f"MCP server {name}: {key}", "no Codex equivalent")
-        if entry is None:
-            self.keep_earlier(name)
-        elif self.is_of_user(name):
+        if self.is_of_user(name):
             self.compare_with_own(name, entry)
         elif name in self.managed:
             self.update(name, entry)
@@ -123,7 +124,9 @@ class CodexServers:
         self.text = mcp.create_config_with_limits(self.text, name, limits)
         return True
 
-    def keep_earlier(self, name):
+    def stop(self, name, reason):
+        """The server cannot be converted: say why, and keep the entry of an earlier run with the limits of today."""
+        self.plan.skip(f"MCP server {name}", reason)
         if name in self.managed:
             self.note(name, "the entry of an earlier run is kept; it can be out of date.")
             self.set_limits(name)
@@ -153,10 +156,12 @@ class CodexServers:
             self.text = self.text.rstrip("\n") + ("\n\n" if self.text.strip() else "") + table
 
     def create_table(self, name, entry):
+        if mcp.find_copied_env(entry) and not self.plan.copies_env:
+            self.stop(name, mcp.get_copy_refusal(entry))
+            return None
         limits = access.get_limits_to_write(self.settings, name, self.existing.get(name, {}))
         try:
             return mcp.toml_table(name, dict(entry, **limits))
         except ValueError as error:
-            self.plan.skip(f"MCP server {name}", str(error))
-            self.keep_earlier(name)
+            self.stop(name, str(error))
             return None

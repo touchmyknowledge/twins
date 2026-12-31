@@ -77,7 +77,8 @@ A skill added later gets an adapter on the next `--apply`.
 - A skill that only the user may start (`disable-model-invocation`, `allow_implicit_invocation: false`) keeps that limit.
 - When `~/.claude.json` is missing, `claude-to-codex` keeps every migrated server, and `codex-to-claude`
   migrates no MCP server if some of them came from Claude.
-- A bridge runs the hooks of one event at the same time and gives each 600 seconds, as both clients do. A hook with
+- A bridge runs the hooks of one event at the same time and gives each 600 seconds, as both clients do
+  (30 for a `UserPromptSubmit` hook of Claude). A hook with
   `onFailure: "block"` that fails or runs out of time refuses the call. The report names the hooks a bridge cannot
   run as their own client does: `http`, `prompt`, `agent` and `mcp_tool` handlers, other events, hooks in
   `config.toml`, an `if` condition (ignored) and `async` (the answer is lost). It reads the global settings, the

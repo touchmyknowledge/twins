@@ -1,5 +1,6 @@
 """Direction 1: Codex reads the live Claude Code setup."""
 
+import contextlib
 import re
 import tomllib
 
@@ -36,12 +37,24 @@ def plan_claude_to_codex(home, project=None, copies_env=False):
         files += [project / ".claude/settings.json", project / ".claude/settings.local.json"]
     report_hook_files(
         plan,
-        files,
+        files + find_plugin_hook_files(home, files),
         is_bridge_command,
     )
     report_permissions(plan, claude, project)
     plan.needs_source("all adapters and links", "read the Claude files live; keep them in place")
     return plan
+
+
+def find_plugin_hook_files(home, settings_files):
+    """The hook files of every plugin that one of the settings files enables, as the bridge merges them."""
+    enabled = {}
+    for path in settings_files:
+        enabled.update(read_json(path, {}).get("enabledPlugins", {}))
+    shared, found = load_runtime_shared(), []
+    for identifier in (name for name, active in enabled.items() if active):
+        with contextlib.suppress(FileNotFoundError, KeyError, ValueError):
+            found.append(shared.plugin_root(home, identifier) / "hooks/hooks.json")
+    return found
 
 
 def plan_instructions(plan, source, target):
@@ -113,11 +126,6 @@ def plan_skills(plan, home, settings, project):
         for source in sorted((root / "skills").glob("*/SKILL.md")):
             plan_codex_adapter(plan, target / (prefix + source.parent.name) / "SKILL.md", source, codex_adapter)
         report_files(plan, root / "commands", "plugin command")
-        report_hook_files(
-            plan,
-            [root / "hooks/hooks.json"],
-            is_bridge_command,
-        )
     for command in sorted((claude / "commands").glob("*.md")):
         plan_codex_adapter(plan, target / command.stem / "SKILL.md", command, command_adapter)
     nested = [path for path in (claude / "commands").rglob("*.md") if path.parent != claude / "commands"]

@@ -11,11 +11,10 @@ import re
 import shlex
 import sys
 
-from hook_runner import call_all
+from hook_runner import call_all, is_runnable
 from shared import memory_folders, plugin_root, trusted_project
 
 HERE = Path(__file__).resolve().parent
-SKIP = ("/twins/bridge.py", "/twins/reverse_bridge.py", "/claude-compat/")
 SESSION_START_LIMIT = 40000
 BLOCK_EVENTS = {"UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop"}
 
@@ -128,9 +127,8 @@ def handlers(home, cwd, event_name, payload, problems):
                     group.get("matcher", ""), payload.get("tool_name", ""), problems):
                 continue
             for handler in group.get("hooks", []):
-                command = handler.get("command", "")
-                if not command or handler.get("type", "command") != "command" or any(part in command for part in SKIP):
-                    continue  # A bridge must never call a bridge.
+                if not is_runnable(handler):
+                    continue
                 key = json.dumps([handler, str(plugin)], sort_keys=True)
                 if key not in seen:
                     seen.add(key)
@@ -332,6 +330,8 @@ def dispatch(home, event_name, event):
         denials += [result[key] for key in ("deny", "ask") if result.get(key)]
         updated = result.get("updatedInput") or updated
     reason = "\n\n".join(denials)
+    if stops and event_name in ("Stop", "SubagentStop"):
+        return {"continue": False, "stopReason": "\n\n".join(stops)}
     if denials and event_name == "PreToolUse":
         return {"hookSpecificOutput": {"hookEventName": event_name, "permissionDecision": "deny",
                                       "permissionDecisionReason": reason}}
@@ -347,7 +347,7 @@ def dispatch(home, event_name, event):
         specific["additionalContext"] = "\n\n".join(contexts)
     if updated and event_name == "PreToolUse" and event.get("tool_name") == "Bash":
         specific.update(permissionDecision="allow", updatedInput=updated)
-    answer = {"hookSpecificOutput": specific} if len(specific) > 1 else {}
+    answer = {"hookSpecificOutput": specific} if len(specific) > 1 and event_name != "PreCompact" else {}
     return dict(answer, **{"continue": False, "stopReason": "\n\n".join(stops)}) if stops else answer
 
 

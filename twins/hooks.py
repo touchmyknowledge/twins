@@ -67,11 +67,9 @@ def foreign_commands(settings, is_bridge):
 def report_hook_files(plan, paths, is_bridge):
     for path in paths:
         try:
-            settings = read_json(path, {})
-        except ValueError as error:
-            plan.skip(path, f"hooks not read: {error}")
-            continue
-        report_unsupported(plan, path, settings, is_bridge)
+            report_unsupported(plan, path, read_json(path, {}), is_bridge)
+        except (ValueError, AttributeError, TypeError) as error:
+            plan.skip(path, f"hooks not read ({type(error).__name__})")
 
 
 def report_unsupported(plan, path, settings, is_bridge):
@@ -80,13 +78,13 @@ def report_unsupported(plan, path, settings, is_bridge):
     for event, groups in settings.get("hooks", {}).items():
         for handler in (handler for group in groups for handler in group.get("hooks", [])):
             kind = handler.get("type", "command")
-            if is_bridge(handler.get("command", "")):
+            if is_bridge(handler.get("command") or ""):
                 continue
             if event not in events:
                 plan.skip(f"{path} hooks.{event}", "the bridge has no such event; the hook does not run")
             elif kind != "command":
                 plan.skip(f"{path} hooks.{event}: {kind} handler", "the bridge runs commands only; the hook does not run")
-            elif handler.get("async"):
-                plan.skip(f"{path} hooks.{event}: async", "the hook runs, but its answer does not reach the agent")
             elif "if" in handler:
                 plan.skip(f"{path} hooks.{event}: if", "the bridge ignores the condition; the hook runs every time")
+            if kind == "command" and event in events and handler.get("async"):
+                plan.skip(f"{path} hooks.{event}: async", "the hook runs, but its answer does not reach the agent")

@@ -8,8 +8,8 @@ from pathlib import Path
 import secrets
 import shutil
 
-from twins.plan import TWINS_BRIDGES, Link, is_twins_bridge, state_of
-from twins.unmerge import clean
+from twins.plan import TWINS_BRIDGES, Link, state_of
+from twins.unmerge import create_clean_text
 
 BACKUPS = Path(".twins/backups")
 DONE = "rolled-back.json"
@@ -186,9 +186,15 @@ def clean_changed(path, entry, directory):
     """Take the parts of Twins out of a file the user changed; return the lists of the report it belongs to."""
     if path.is_symlink() or not path.is_file():
         return ["kept"]
-    current = path.read_text()
-    original = Path(entry["backup"]).read_text() if "backup" in entry else ""
-    text, has_leftovers = clean(
+    data = path.read_bytes()
+    try:
+        current = data.decode()
+        original = Path(entry["backup"]).read_text() if "backup" in entry else ""
+    except UnicodeDecodeError:
+        return ["kept"]
+    line_end = "\r\n" if "\r\n" in current else "\n"
+    current = current.replace("\r\n", "\n")
+    text, has_leftovers = create_clean_text(
         entry,
         original,
         current,
@@ -197,14 +203,14 @@ def clean_changed(path, entry, directory):
         return ["kept"]
     write_new(
         directory / f"{secrets.token_hex(8)}.before-rollback",
-        current.encode(),
+        data,
         PRIVATE,
     )
-    if path.read_text() != current:
+    if path.read_bytes() != data:
         raise RuntimeError(f"{path} changed during the rollback")
     replace_with(
         path,
-        text,
+        text.replace("\n", line_end),
         path,
         False,
     )
@@ -213,10 +219,25 @@ def clean_changed(path, entry, directory):
 
 def is_bridge_in_use(path, kept):
     """True when `path` is a bridge, or a file beside it, that a settings file left as it is still names."""
-    if not str(path).endswith(TWINS_BRIDGES) and path.parent.name != "twins":
-        return False
     files = [Path(item) for item in kept]
-    return any(item.is_file() and is_twins_bridge(item.read_text(errors="replace")) for item in files)
+    bridges = [str(path.parent.parent) + bridge for bridge in TWINS_BRIDGES]
+    texts = [item.read_text(errors="replace").replace("\\/", "/") for item in files if item.is_file()]
+    return path.parent.name == "twins" and any(bridge in text for bridge in bridges for text in texts)
+
+
+def is_policy_in_use(path, kept):
+    """True for the limit of a skill whose adapter the user changed, so that the skill stays without it."""
+    return path.name == "openai.yaml" and str(path.parent.parent / "SKILL.md") in kept
+
+
+def find_done(directory):
+    """The paths an earlier rollback of this backup has finished with."""
+    store = directory / DONE
+    if not store.is_file():
+        return set()
+    earlier = json.loads(store.read_text())
+    done = [path for key in ("restored", "removed", "cleaned", "already") for path in earlier.get(key, [])]
+    return set(done) - set(earlier.get("kept", []))
 
 
 def rollback(home, backup=None):
@@ -224,17 +245,18 @@ def rollback(home, backup=None):
     directory = Path(backup) if backup else latest_backup(home)
     manifest = json.loads((directory / "manifest.json").read_text())
     result = {"backup": str(directory), "restored": [], "removed": [], "cleaned": [], "kept": [], "already": []}
+    done = find_done(directory)
     for entry in reversed(manifest["entries"]):
         path = Path(entry["path"])
         current = state_of(path)
-        if current == original_state(entry):
+        if current == original_state(entry) or str(path) in done:
             result["already"].append(str(path))
             continue
         if current != written_state(entry):
             for key in clean_changed(path, entry, directory):
                 result[key].append(str(path))
             continue
-        if entry["created"] and is_bridge_in_use(path, result["kept"]):
+        if entry["created"] and (is_bridge_in_use(path, result["kept"]) or is_policy_in_use(path, result["kept"])):
             result["kept"].append(str(path))
             continue
         if entry["created"]:

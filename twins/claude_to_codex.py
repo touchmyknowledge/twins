@@ -7,7 +7,7 @@ from twins import access, mcp
 from twins.hooks import with_bridge
 from twins.plan import FALLBACK, MARKER, RUNTIME, Plan, codex_home, load_runtime_shared, read_json
 from twins.unmerge import get_server_digest
-from twins.skills import codex_adapter, command_adapter, get_policy_path, is_adapter, plan_codex_adapter, plan_exclude
+from twins.skills import codex_adapter, command_adapter, get_policy_path, is_adapter, is_own_policy, plan_codex_adapter, plan_exclude
 
 PATH_TOOLS = ("Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "WebFetch")
 RUNTIME_FILES = ("bridge.py", "shared.py", "workflow.mjs", "INSTRUCTIONS.md")
@@ -84,12 +84,27 @@ def plan_config(
         plan.in_place.add(path)
 
 
-def note_kept(plan, name, managed):
-    if name in managed:
-        plan.note(f"MCP server {name}: the entry of an earlier run is kept; it can be out of date.")
+def find_common(server):
+    return mcp.without_empty_env({key: value for key, value in server.items() if key in mcp.COMMON})
 
 
-def without_refused(plan, settings, servers):
+def keep_earlier(plan, text, settings, name, existing, managed):
+    """Leave the entry of an earlier run when the server cannot be converted, but with the limits of today."""
+    if name not in managed:
+        return text
+    plan.note(f"MCP server {name}: the entry of an earlier run is kept; it can be out of date.")
+    current = existing[name]
+    limits = access.get_limits_to_write(settings, name, current)
+    if has_limits(current, limits):
+        return text
+    return mcp.create_config_with_limits(text, name, limits)
+
+
+def has_limits(server, limits):
+    return all(server.get(key) == value for key, value in limits.items())
+
+
+def find_allowed_servers(plan, settings, servers):
     """The servers Claude itself lets the user reach, and the reasons for the others."""
     allowed, refused = {}, {}
     for name, server in servers.items():
@@ -131,7 +146,7 @@ def plan_servers(
         if managed:
             plan.note(f"No {state}; the MCP servers of an earlier run are kept.")
         return text
-    servers, refused = without_refused(
+    servers, refused = find_allowed_servers(
         plan,
         settings,
         source.get("mcpServers", {}),
@@ -141,25 +156,53 @@ def plan_servers(
         for key in unknown:
             plan.skip(f"MCP server {name}: {key}", "no Codex equivalent")
         if entry is None:
-            note_kept(plan, name, managed)
+            text = keep_earlier(
+                plan,
+                text,
+                settings,
+                name,
+                existing,
+                managed,
+            )
             continue
         note_projects(plan, source.get("projects", {}), name)
-        limits = access.get_limits(settings, name, existing.get(name, {}) if name in managed else {})
+        is_users = name in existing and name not in managed
+        get_limits = access.get_limits if is_users else access.get_limits_to_write
+        limits = get_limits(settings, name, existing.get(name, {}))
         if name in existing:
-            current = mcp.without_empty_env({k: v for k, v in existing[name].items() if k in mcp.COMMON})
-            is_limited = all(existing[name].get(key) == value for key, value in limits.items())
-            if current == entry and (is_limited or name not in managed):
+            current = find_common(existing[name])
+            extra = access.find_extra_limits(settings, name, existing[name]) if name in managed else []
+            if extra:
+                plan.note(f"MCP server {name}: these limits stay in Codex, no rule of Claude asks for them now: "
+                          f"{', '.join(extra)}.")
+            approved = access.find_approved_tools(settings, name, existing[name])
+            if approved:
+                plan.note(f"MCP server {name}: Claude asks about it, but you approved these tools in Codex: "
+                          f"{', '.join(approved)}.")
+            if current == entry and has_limits(existing[name], limits):
                 plan.in_place.add(f"mcp:{name}")
                 continue
             if name not in managed:
-                plan.conflict(f"MCP server {name}", "Codex already has a different server with this name; kept")
+                is_same = current == entry
+                plan.conflict(f"MCP server {name}", "Codex already has this server without the limits of Claude; kept"
+                              if is_same else "Codex already has a different server with this name; kept")
+                continue
+            if current == entry:
+                text = mcp.create_config_with_limits(text, name, limits)
                 continue
         entry = dict(entry, **limits)
         try:
             table = mcp.toml_table(name, entry)
         except ValueError as error:
             plan.skip(f"MCP server {name}", str(error))
-            note_kept(plan, name, managed)
+            text = keep_earlier(
+                plan,
+                text,
+                settings,
+                name,
+                existing,
+                managed,
+            )
             continue
         plan.added_servers.setdefault(codex_home(home) / "config.toml", {})[name] = get_server_digest(entry)
         if name in managed:
@@ -170,6 +213,11 @@ def plan_servers(
                 plan.note(f"MCP server {name}: written from Claude again; no longer in Codex: {', '.join(dropped)}.")
         else:
             text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + table
+    if config.get("approval_policy") == "never" and any(name not in refused for name in servers):
+        plan.note("Codex has approval_policy \"never\": it refuses a tool of an MCP server that it would have to ask about.")
+    for name in refused:
+        if name in existing and name not in managed:
+            plan.conflict(f"MCP server {name}", "Codex has its own server with this name, which Claude does not allow; kept")
     for name in managed:
         if name not in servers:
             text = mcp.without_managed(text, name)
@@ -217,7 +265,7 @@ def plan_skills(plan, home, settings, project):
             continue
         if plan_codex_adapter(plan, destination, source, codex_adapter):
             made.append(destination)
-            made += [path for path in [get_policy_path(destination)] if path in plan.writes or path.is_file()]
+            made += [path for path in [get_policy_path(destination)] if path in plan.writes or is_own_policy(path)]
     plan_exclude(plan, project, made)
 
 

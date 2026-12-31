@@ -106,7 +106,8 @@ def plan_servers(plan, home, config, config_path):
             plan.skip(f"MCP server {name}: tools.{tool}.approval_mode = {mode}", "not migrated")
         entry, unknown = mcp.codex_to_claude(server)
         if entry is None:
-            plan.skip(f"MCP server {name}", "; ".join(unknown))
+            stays = "; Claude still has a server with this name" if name in servers else ""
+            plan.skip(f"MCP server {name}", "; ".join(unknown) + stays)
             continue
         for key in unknown:
             plan.skip(f"MCP server {name}: {key}", "no Claude equivalent")

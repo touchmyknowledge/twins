@@ -1,8 +1,7 @@
 import json
-import subprocess
 import tomllib
 
-from helpers import HomeTestCase, build_claude, build_codex, write
+from helpers import ASK, HomeTestCase, build_claude, build_codex, write
 
 SECRET = "made-up-secret"
 BRIDGES = {
@@ -120,14 +119,11 @@ class RollbackAfterEditsTests(HomeTestCase):
                 self.assertIn(str(settings), result["kept"])
                 self.assertIn(str(bridge), result["kept"])
                 self.assertEqual(settings.read_text(), broken)
-                run = subprocess.run(
-                    ["python3", str(bridge), "Stop"],
-                    input="{}",
-                    capture_output=True,
-                    text=True,
-                    env=dict(HOME=str(self.home), PATH="/usr/bin:/bin:/opt/homebrew/bin"),
+                self.run_hook(
+                    bridge,
+                    "Stop",
+                    dict(session_id="s", cwd=str(self.home)),
                 )
-                self.assertNotEqual(run.returncode, 2, run.stderr)
 
     def test_a_rollback_of_a_second_apply_keeps_the_hooks_of_the_first(self):
         # Arrange
@@ -217,3 +213,162 @@ class RollbackAfterEditsTests(HomeTestCase):
         self.assertEqual(code, 0, self.last_stderr)
         self.assertEqual(result["cleaned"], [str(config)])
         self.assertNotIn("mcp_servers", config.read_text())
+
+    def write_servers(self, **servers):
+        write(self.home / ".claude.json", json.dumps(dict(mcpServers=servers)))
+        self.migrate("claude-to-codex")
+
+    def test_a_server_the_apply_only_changed_goes_back_to_its_earlier_entry(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="old", env=dict(A="1")))
+        approval = '[mcp_servers.db.tools.read]\napproval_mode = "approve"\n'
+        config.write_text(config.read_text() + approval)
+        self.write_servers(db=dict(command="new"), added=dict(command="a"))
+        config.write_text('model = "mine"\n' + config.read_text())
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        data = tomllib.loads(config.read_text())
+        tools = dict(read=dict(approval_mode="approve"))
+        self.assertEqual(data["mcp_servers"], dict(db=dict(command="old", env=dict(A="1"), tools=tools, **ASK)))
+        self.assertEqual(data["model"], "mine")
+
+    def test_a_backup_of_an_older_twins_reports_the_servers_it_cannot_remove(self):
+        # Arrange
+        build_codex(self.home)
+        self.write_servers(db=dict(command="d"))
+        files = {
+            "claude-to-codex": self.home / ".codex/config.toml",
+            "codex-to-claude": self.home / ".claude.json",
+        }
+        self.migrate("codex-to-claude")
+        files["codex-to-claude"].write_text(files["codex-to-claude"].read_text() + "\n")
+        files["claude-to-codex"].write_text(files["claude-to-codex"].read_text() + "# mine\n")
+        for manifest in (self.home / ".twins/backups").glob("*/manifest.json"):
+            self.edit_json(manifest, lambda data: [entry.pop("servers", None) for entry in data["entries"]])
+        for direction in ("codex-to-claude", "claude-to-codex"):
+            with self.subTest(direction):
+                # Act
+                code, result = self.twins("rollback")
+
+                # Assert
+                self.assertEqual(code, 1)
+                self.assertIn(str(files[direction]), result["kept"])
+
+    def test_a_changed_file_in_another_encoding_is_kept_and_does_not_stop_the_rollback(self):
+        # Arrange
+        build_claude(self.home)
+        self.migrate("claude-to-codex")
+        adapter = self.home / ".agents/skills/review/SKILL.md"
+        config = self.home / ".codex/config.toml"
+        for path in (adapter, config):
+            path.write_bytes(b"caf\xe9\n")
+
+        # Act
+        code, result = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 1, self.last_stderr)
+        self.assertEqual(sorted(result["kept"]), sorted((str(adapter), str(config))))
+        self.assertFalse((self.home / ".codex/twins/bridge.py").exists())
+
+    def test_windows_line_ends_of_the_user_stay(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="d"))
+        edited = (config.read_text() + '[mcp_servers.mine]\ncommand = "m"\n').replace("\n", "\r\n").encode()
+        config.write_bytes(edited)
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertEqual(config.read_bytes(), b'[mcp_servers.mine]\r\ncommand = "m"\r\n')
+        saved = next((self.home / ".twins/backups").rglob("*.before-rollback"))
+        self.assertEqual(saved.read_bytes(), edited)
+
+    def test_a_command_the_user_added_to_a_handler_of_twins_stays_with_its_bridge(self):
+        # Arrange
+        settings, bridge = (self.home / name for name in BRIDGES["claude-to-codex"])
+        self.migrate("claude-to-codex")
+
+        def change(data):
+            data["hooks"]["Stop"][0]["hooks"][0]["command"] += "; echo mine"
+
+        self.edit_json(settings, change)
+
+        # Act
+        code, result = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.get_commands(settings)), 1)
+        self.assertTrue(self.get_commands(settings)[0].endswith("; echo mine"))
+        self.assertTrue(bridge.is_file())
+        self.assertIn(str(settings), result["kept"])
+
+    def test_the_limit_of_a_skill_stays_with_an_adapter_the_user_changed(self):
+        # Arrange
+        text = "---\nname: deploy\ndescription: Deploy\ndisable-model-invocation: true\n---\nx\n"
+        write(self.home / ".claude/skills/deploy/SKILL.md", text)
+        self.migrate("claude-to-codex")
+        adapter = self.home / ".agents/skills/deploy/SKILL.md"
+        adapter.write_text(adapter.read_text() + "Mine.\n")
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertIn("allow_implicit_invocation: false", (adapter.parent / "agents/openai.yaml").read_text())
+
+    def test_a_repeated_rollback_leaves_a_finished_file_alone(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="d"))
+        migrated = config.read_text()
+        config.write_text(migrated + "# mine\n")
+        _, first = self.twins("rollback")
+        config.write_text(migrated + "# mine again\n")
+
+        # Act
+        code, result = self.twins(
+            "rollback",
+            "--backup",
+            first["backup"],
+        )
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertIn(str(config), result["already"])
+        self.assertEqual(config.read_text(), migrated + "# mine again\n")
+
+    def test_the_setting_of_twins_goes_when_the_user_wrote_right_under_it(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.migrate("claude-to-codex")
+        config.write_text(config.read_text().rstrip("\n") + '\nmodel = "mine"\n')
+
+        # Act
+        self.twins("rollback")
+
+        # Assert
+        self.assertEqual(config.read_text(), 'model = "mine"\n')
+
+    def test_a_tool_setting_that_is_no_approval_keeps_the_server(self):
+        # Arrange
+        config = self.home / ".codex/config.toml"
+        self.write_servers(db=dict(command="d"))
+        config.write_text(config.read_text() + "[mcp_servers.db.tools.read]\noutput_token_limit = 5\n")
+
+        # Act
+        code, _ = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 1)
+        self.assertEqual(tomllib.loads(config.read_text())["mcp_servers"]["db"]["tools"], dict(read=dict(output_token_limit=5)))

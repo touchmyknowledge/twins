@@ -90,3 +90,34 @@ class SecretTests(HomeTestCase):
                 self.assertNotIn(SECRET, output)
                 for part in expected:
                     self.assertIn(part, output)
+
+    def test_a_value_that_looks_like_a_script_is_not_the_name_of_a_hook(self):
+        script = write(self.home / "guard.sh", "exit 3\n")
+        write(self.home / ".codex/config.toml", "")
+        bridges = {
+            "codex-to-claude": (".codex/hooks.json", ".claude/twins/reverse_bridge.py"),
+            "claude-to-codex": (".claude/settings.json", ".codex/twins/bridge.py"),
+        }
+        event = dict(
+            session_id="s",
+            cwd=str(self.home),
+            tool_name="Bash",
+            tool_input=dict(command="ls"),
+        )
+        for direction, (settings, bridge) in bridges.items():
+            with self.subTest(direction):
+                # Arrange
+                handler = dict(type="command", command=f"KEY={SECRET}.sh bash {script} https://x.invalid/{SECRET}.sh")
+                write(self.home / settings, json.dumps(dict(hooks=dict(PreToolUse=[dict(hooks=[handler])]))))
+                self.twins(
+                    "migrate",
+                    direction,
+                    "--apply",
+                )
+
+                # Act
+                output = json.dumps(self.run_hook(self.home / bridge, "PreToolUse", event))
+
+                # Assert
+                self.assertIn("guard.sh exited with code 3" if "codex" == direction[-5:] else "code 3: guard.sh", output)
+                self.assertNotIn(SECRET, output)

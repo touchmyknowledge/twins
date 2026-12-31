@@ -54,13 +54,19 @@ A skill added later gets an adapter on the next `--apply`.
 - Tables and whole-line comments between settings that you add to `~/.codex/config.toml` stay.
   For an MCP server that Twins migrated:
   - it is left untouched while its `command`, `args`, `url` and `env` equal those in Claude;
+  - when only a limit changed, only the limit is written;
   - when they differ, Twins writes the server from Claude again. Tool approvals stay. Other settings that
     you added to it are removed, and the report names them, `env` variables included;
   - when it can no longer be converted, its earlier entry stays, with a note in the report;
   - when it is gone from Claude, all its tables are removed, with a note in the report.
+- Codex asks before every tool of a migrated MCP server (`default_tools_approval_mode = "prompt"`), as Claude does,
+  unless an `allow` rule of Claude covers the whole server or you chose another mode in Codex. With
+  `approval_policy = "never"` Codex refuses such a call instead.
 - Limits of Claude on an MCP server go with it. A denied tool becomes `disabled_tools`; an `ask` rule makes Codex
-  ask for every tool of the server. A server that Claude denies, or whose deny rule Codex cannot express, is not
-  migrated, and an earlier entry is removed. Limits that you set in Codex stay. Twins never carries an `allow` rule.
+  ask for every tool of the server, except those you approved in Codex; the report names them. A server that Claude denies, or whose deny rule Codex cannot express, is not
+  migrated, and an earlier entry is removed. Limits that are in Codex already stay, and the report names those that no rule asks for.
+  Twins never carries an `allow` rule. A tool whose real name has characters other than letters, digits, `_` and `-`
+  is not recognised in a deny rule: Claude writes `_` for them.
 - A server with `enabled_tools` or `disabled_tools` in Codex is not migrated to Claude.
 - A skill that only the user may start (`disable-model-invocation`, `allow_implicit_invocation: false`) keeps that limit.
 - When `~/.claude.json` is missing, `claude-to-codex` keeps every migrated server, and `codex-to-claude`
@@ -80,8 +86,10 @@ A skill added later gets an adapter on the next `--apply`.
 - `rollback` restores a file only if it still holds exactly what Twins wrote.
   In a settings file you changed after the apply (`config.toml`, `hooks.json`, `settings.json`, `.claude.json`)
   it takes out only what Twins added; the text before that is saved in the backup folder.
-  An MCP server that you changed stays, and the file is listed as kept too.
-  Any other changed file is kept and listed, and the exit code is 1. A bridge stays while a kept file names it.
+  An MCP server that you changed stays, and the file is listed as kept too. A server that the apply only
+  changed goes back to its earlier entry.
+  Any other changed file is kept and listed, and the exit code is 1. A bridge stays while a kept file names it,
+  and the limit of a skill stays with an adapter you changed.
   The backup is still marked done, so the next `twins rollback` goes to the older apply;
   `twins rollback --backup <dir>` reaches this one again.
 - `--apply` stops, and writes nothing more, when a file changed after the preview step read it.

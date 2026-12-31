@@ -73,7 +73,7 @@ def toml_value(field, value):
     return "[" + ", ".join(toml_value(field, item) for item in value) + "]"
 
 
-def limit_value(field, value):
+def get_limit_value(field, value):
     return str(value).lower() if isinstance(value, bool) else toml_value(field, value)
 
 
@@ -82,7 +82,7 @@ def toml_table(name, entry):
     key = toml_key(name)
     lines = [TAG + json.dumps(name), f"[mcp_servers.{key}]"]
     lines += [f"{field} = {toml_value(field, entry[field])}" for field in ("command", "args", "url") if field in entry]
-    lines += [f"{field} = {limit_value(field, entry[field])}" for field in LIMIT_KEYS if field in entry]
+    lines += [f"{field} = {get_limit_value(field, entry[field])}" for field in LIMIT_KEYS if field in entry]
     env = entry.get("env") or {}
     if not isinstance(env, dict):
         raise ValueError("env is not a table")
@@ -208,6 +208,21 @@ def split_trailing_comments(items):
     while end and is_comment_or_blank(items[end - 1]):
         end -= 1
     return items[:end], items[end:]
+
+
+def is_limit_setting(statement):
+    return not is_comment_or_blank(statement) and next(iter(tomllib.loads(statement))) in LIMIT_KEYS
+
+
+def create_config_with_limits(text, name, limits):
+    """Set the limits of the server `name`; everything else in its tables stays as it is."""
+    lines = [f"{field} = {get_limit_value(field, limits[field])}\n" for field in LIMIT_KEYS if field in limits]
+    kept = []
+    for path, items in find_regions(text if text.endswith("\n") else text + "\n"):
+        if path == ("mcp_servers", name):
+            items = [items[0], *lines, *(item for item in items[1:] if not is_limit_setting(item))]
+        kept += items
+    return "".join(kept)
 
 
 def create_config_with_server(text, name, table):

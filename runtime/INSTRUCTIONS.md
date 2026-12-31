@@ -32,7 +32,7 @@ nonconflicting project guidance. Inspect deeper instruction files before editing
 - To execute a JavaScript `Workflow` script, use
   `node ~/.codex/twins/workflow.mjs --script <absolute scriptPath> --args <args> --output <result path>`.
   This needs Claude Code installed: it runs the script with read-only Claude workers,
-  keeping its model choices and structured results. Read the result and run.json;
+  keeping its model choices and structured results. The workers have no MCP servers. Read the result and run.json;
   a failed or incomplete run never counts as a clean review. The runner applies the
   existing Workflow hooks and never pushes or creates a pull request.
 - For a committed review, keep each attempt in a new output directory outside the

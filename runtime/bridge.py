@@ -238,17 +238,15 @@ def rule_context(home, event):
     return "Before changing files, read these Claude rules in full:\n" + "\n".join(needed)
 
 
-def record_rule_reads(home, event):
+def find_rule_reads(home, event):
+    """The rules that a `cat` command reads, each with the hash of its text."""
     inp = event.get("tool_input", {})
     try:
         words = shlex.split(inp.get("command", ""))
     except ValueError:
-        return
+        return {}
     if not words or Path(words[0]).name != "cat":
-        return
-    response = event.get("tool_response")
-    if isinstance(response, dict) and response.get("exit_code", 0) != 0:
-        return
+        return {}
     cwd = event.get("cwd", os.getcwd())
     eligible = {path.resolve() for directory in rule_directories(home, cwd) for path in directory.glob("*.md")}
     read = {}
@@ -256,6 +254,25 @@ def record_rule_reads(home, event):
         path = (Path(cwd) / Path(os.path.expandvars(os.path.expanduser(word)))).resolve()
         if path in eligible and path.is_file():
             read[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return read
+
+
+def is_only_reading(home, event):
+    """Every part of the command reads a rule or a skill, and nothing else runs or is written."""
+    inp = event.get("tool_input", {})
+    command = inp.get("command", "") if isinstance(inp, dict) else ""
+    parts = [part for part in re.split(r"&&|;|\n", command) if part.strip()]
+    if not parts or re.search(r"[|<>&`]|\$\(", "".join(parts)):
+        return False
+    events = [dict(event, tool_input={"command": part}) for part in parts]
+    return all(find_rule_reads(home, part) or read_skills(part) for part in events)
+
+
+def record_rule_reads(home, event):
+    response = event.get("tool_response")
+    if isinstance(response, dict) and response.get("exit_code", 0) != 0:
+        return
+    read = find_rule_reads(home, event)
     if not read:
         return
     state = state_file(home, event)
@@ -345,7 +362,9 @@ def dispatch(home, event_name, event):
     specific = {"hookEventName": event_name}
     if contexts:
         specific["additionalContext"] = "\n\n".join(contexts)
-    if updated and event_name == "PreToolUse" and event.get("tool_name") == "Bash":
+    # Another command would hide the read: the rule or the skill would count as not read.
+    if (updated and event_name == "PreToolUse" and event.get("tool_name") == "Bash"
+            and not is_only_reading(home, native)):
         specific.update(permissionDecision="allow", updatedInput=updated)
     answer = {"hookSpecificOutput": specific} if len(specific) > 1 and event_name != "PreCompact" else {}
     return dict(answer, **{"continue": False, "stopReason": "\n\n".join(stops)}) if stops else answer

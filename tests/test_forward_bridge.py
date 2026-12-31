@@ -60,6 +60,36 @@ class ForwardBridgeTests(HomeTestCase):
         self.assertEqual(after_read, {})
         self.assertEqual(after_change["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_a_hook_that_rewrites_commands_does_not_hide_the_read_of_a_rule_or_a_skill(self):
+        # Arrange
+        rule = write(self.home / ".claude/rules/python.md", '---\npaths:\n  - "**/*.py"\n---\nUse types.\n')
+        skill = write(self.home / ".agents/skills/demo/SKILL.md", "---\nname: demo\ndescription: d\n---\n")
+        other = write(self.work / "notes.md", "notes\n")
+        output = {"hookSpecificOutput": {"permissionDecision": "allow", "updatedInput": {"command": "other-reader"}}}
+        self.add_hook("PreToolUse", f"cat >/dev/null; echo '{json.dumps(output)}'", matcher="Bash")
+        self.save()
+        expected = {
+            f"cat {rule}": False,
+            f"cat {skill}": False,
+            f"cat {rule} && cat {skill}": False,
+            f"cat {other}": True,
+            f"cat {rule}; rm {other}": True,
+            f"cat {rule} > {other}": True,
+            f"cat {rule} $(rm {other})": True,
+            f"cat {rule} | sh": True,
+            f"cat {rule} & rm {other}": True,
+        }
+
+        # Act
+        rewritten = {}
+        for command in expected:
+            verdict = self.run_hook(BRIDGE, "PreToolUse", self.event(tool_name="Bash",
+                                                                      tool_input={"command": command}))
+            rewritten[command] = "updatedInput" in verdict.get("hookSpecificOutput", {})
+
+        # Assert
+        self.assertEqual(rewritten, expected)
+
     def test_claude_ask_deny_and_block_each_become_a_codex_deny(self):
         outputs = {
             "ask": {"hookSpecificOutput": {"permissionDecision": "ask", "permissionDecisionReason": "R ask"}},

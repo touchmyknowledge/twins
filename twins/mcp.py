@@ -4,6 +4,8 @@ import json
 import re
 import tomllib
 
+from twins.access import LIMIT_KEYS
+
 COMMON = {"command", "args", "env", "url"}
 TAG = "# twins-managed mcp_servers "
 
@@ -35,7 +37,9 @@ def without_empty_env(entry):
 def codex_to_claude(server):
     if server.get("enabled") is False:
         return None, ["disabled in Codex, not migrated"]
-    unknown = sorted(set(server) - COMMON - {"tools", "enabled"})
+    if "enabled_tools" in server or server.get("disabled_tools"):
+        return None, ["Codex limits its tools and Claude has no such limit for one server; not migrated"]
+    unknown = sorted(set(server) - COMMON - {"tools", "enabled", "disabled_tools"})
     if isinstance(server.get("command"), str):
         entry = {"type": "stdio", "command": server["command"]}
         entry.update({key: server[key] for key in ("args", "env") if key in server})
@@ -69,11 +73,16 @@ def toml_value(field, value):
     return "[" + ", ".join(toml_value(field, item) for item in value) + "]"
 
 
+def limit_value(field, value):
+    return str(value).lower() if isinstance(value, bool) else toml_value(field, value)
+
+
 def toml_table(name, entry):
     """Render one managed table and prove that it parses back to `entry`."""
     key = toml_key(name)
     lines = [TAG + json.dumps(name), f"[mcp_servers.{key}]"]
     lines += [f"{field} = {toml_value(field, entry[field])}" for field in ("command", "args", "url") if field in entry]
+    lines += [f"{field} = {limit_value(field, entry[field])}" for field in LIMIT_KEYS if field in entry]
     env = entry.get("env") or {}
     if not isinstance(env, dict):
         raise ValueError("env is not a table")

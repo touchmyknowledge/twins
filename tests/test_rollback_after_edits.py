@@ -189,3 +189,31 @@ class RollbackAfterEditsTests(HomeTestCase):
                 self.assertEqual(code, 0, self.last_stderr)
                 self.assertEqual(json.loads(settings.read_text()), dict(note="mine"))
                 self.assertFalse(bridge.exists())
+
+    def test_a_handler_added_to_the_group_of_twins_stays(self):
+        # Arrange
+        settings = self.home / ".codex/hooks.json"
+        self.migrate("claude-to-codex")
+        mine = dict(type="command", command="echo mine")
+        self.edit_json(settings, lambda data: data["hooks"]["Stop"][0]["hooks"].append(mine))
+
+        # Act
+        self.twins("rollback")
+
+        # Assert
+        self.assertEqual(self.get_commands(settings), ["echo mine"])
+
+    def test_a_tool_approval_given_in_codex_does_not_keep_a_server_of_twins(self):
+        # Arrange
+        build_claude(self.home)
+        config = self.home / ".codex/config.toml"
+        self.migrate("claude-to-codex")
+        config.write_text(config.read_text() + '[mcp_servers.files.tools.read]\napproval_mode = "approve"\n')
+
+        # Act
+        code, result = self.twins("rollback")
+
+        # Assert
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertEqual(result["cleaned"], [str(config)])
+        self.assertNotIn("mcp_servers", config.read_text())

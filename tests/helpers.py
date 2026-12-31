@@ -105,6 +105,8 @@ def git_init(path):
 
 
 class HomeTestCase(unittest.TestCase):
+    copy_env = True
+
     def setUp(self):
         self.environment = mock.patch.dict(os.environ)
         self.environment.start()
@@ -124,6 +126,8 @@ class HomeTestCase(unittest.TestCase):
 
         stdout, stderr = io.StringIO(), io.StringIO()
         arguments = [*args, "--home", str(self.home)]
+        if self.copy_env and args[0] == "migrate":
+            arguments.append("--copy-env")
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = main(arguments + ["--json"])
         text = stdout.getvalue()

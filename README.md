@@ -18,6 +18,7 @@ them, so an edit in one tool is visible in the other at once.
 bin/twins migrate claude-to-codex              # preview: shows the plan, changes nothing
 bin/twins migrate claude-to-codex --apply      # write, with a backup
 bin/twins migrate codex-to-claude --apply      # the other direction
+bin/twins migrate claude-to-codex --apply --copy-env   # also copy the env values of MCP servers
 bin/twins migrate claude-to-codex --apply --project ~/code/my-repo
 bin/twins rollback                             # undo the latest apply
 bin/twins rollback --backup ~/.twins/backups/<folder>
@@ -47,6 +48,10 @@ A skill added later gets an adapter on the next `--apply`.
 - `--apply` backs up every file it touches to `~/.twins/backups/<time>-<direction>/`
   before it writes, then reads every file back. A planning error stops the run before
   the first write.
+- The values in the `env` of an MCP server are copied only with `--copy-env`; without it such a server is not
+  migrated and the report names the variables. A reference to a variable of the same name (`"TOKEN": "${TOKEN}"`,
+  `env_vars` in Codex) is carried by name. Codex fills no other `${...}`, so a server with one is not migrated.
+  Values in `args` and `url` are copied as they are.
 - A new `~/.codex/config.toml` or `~/.claude.json` is readable by its owner only (0600),
   because MCP `env` values can hold secrets. A file that already exists keeps its mode;
   the report has a note when other users can access it.

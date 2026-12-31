@@ -60,35 +60,76 @@ class ForwardBridgeTests(HomeTestCase):
         self.assertEqual(after_read, {})
         self.assertEqual(after_change["hookSpecificOutput"]["permissionDecision"], "deny")
 
-    def test_a_hook_that_rewrites_commands_does_not_hide_the_read_of_a_rule_or_a_skill(self):
+    def call(self, command, rewritten, call_id="call-1", exit_code=0):
+        """One Bash call whose command a hook rewrites; Codex shows the new command afterwards."""
+        verdict = self.run_hook(BRIDGE, "PreToolUse", self.event(
+            tool_name="Bash", tool_input={"command": command}, tool_use_id=call_id))
+        self.state_during_call = (self.home / ".twins/state/s1.json").read_text()
+        self.run_hook(BRIDGE, "PostToolUse", self.event(
+            tool_name="Bash", tool_input={"command": rewritten}, tool_use_id=call_id,
+            tool_response={"exit_code": exit_code}))
+        return verdict["hookSpecificOutput"]
+
+    def add_rewriting_hook(self, command):
+        output = {"hookSpecificOutput": {"permissionDecision": "allow", "updatedInput": {"command": command}}}
+        self.add_hook("PreToolUse", f"cat >/dev/null; echo '{json.dumps(output)}'", matcher="Bash")
+
+    def test_a_rule_counts_as_read_after_a_hook_rewrote_the_command_that_reads_it(self):
         # Arrange
         rule = write(self.home / ".claude/rules/python.md", '---\npaths:\n  - "**/*.py"\n---\nUse types.\n')
-        skill = write(self.home / ".agents/skills/demo/SKILL.md", "---\nname: demo\ndescription: d\n---\n")
-        other = write(self.work / "notes.md", "notes\n")
-        output = {"hookSpecificOutput": {"permissionDecision": "allow", "updatedInput": {"command": "other-reader"}}}
-        self.add_hook("PreToolUse", f"cat >/dev/null; echo '{json.dumps(output)}'", matcher="Bash")
+        self.add_rewriting_hook("other-reader")
         self.save()
-        expected = {
-            f"cat {rule}": False,
-            f"cat {skill}": False,
-            f"cat {rule} && cat {skill}": False,
-            f"cat {other}": True,
-            f"cat {rule}; rm {other}": True,
-            f"cat {rule} > {other}": True,
-            f"cat {rule} $(rm {other})": True,
-            f"cat {rule} | sh": True,
-            f"cat {rule} & rm {other}": True,
-        }
+        patch = self.event(tool_name="apply_patch", tool_input={"command": PATCH})
 
         # Act
-        rewritten = {}
-        for command in expected:
-            verdict = self.run_hook(BRIDGE, "PreToolUse", self.event(tool_name="Bash",
-                                                                      tool_input={"command": command}))
-            rewritten[command] = "updatedInput" in verdict.get("hookSpecificOutput", {})
+        failed = self.call(f"cat {rule} # token-1", "other-reader", exit_code=1)
+        after_failed = self.run_hook(BRIDGE, "PreToolUse", patch)
+        self.run_hook(BRIDGE, "PostToolUse", self.event(
+            tool_name="Bash", tool_input={"command": "ls"}, tool_use_id="call-1", tool_response={"exit_code": 0}))
+        after_other = self.run_hook(BRIDGE, "PreToolUse", patch)
+        done = self.call(f"cat {rule} # token-1", "other-reader")
+        after_done = self.run_hook(BRIDGE, "PreToolUse", patch)
 
         # Assert
-        self.assertEqual(rewritten, expected)
+        self.assertEqual(failed["updatedInput"], {"command": "other-reader"})
+        self.assertEqual(done["updatedInput"], {"command": "other-reader"})
+        self.assertEqual(after_failed["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(after_other["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(after_done, {})
+        self.assertIn(str(rule), self.state_during_call)
+        self.assertNotIn("token-1", self.state_during_call)
+
+    def test_a_skill_read_reaches_claude_hooks_once_after_a_hook_rewrote_the_command(self):
+        for rewritten in ("other-reader", None):
+            with self.subTest(rewritten=rewritten):
+                # Arrange
+                skill = write(self.home / ".agents/skills/demo/SKILL.md", "---\nname: demo\ndescription: d\n---\n")
+                (self.home / "skills.log").unlink(missing_ok=True)
+                self.settings = {"hooks": {}}
+                self.add_rewriting_hook("other-reader")
+                self.add_hook("PostToolUse", f"cat >/dev/null; echo read >> {self.home / 'skills.log'}", matcher="^Skill$")
+                self.save()
+
+                # Act
+                self.call(f"cat {skill}", rewritten or f"cat {skill}")
+
+                # Assert
+                self.assertEqual((self.home / "skills.log").read_text(), "read\n")
+
+    def test_a_skill_that_cannot_be_decoded_does_not_lose_the_answer_of_a_hook(self):
+        # Arrange
+        skill = self.home / ".agents/skills/demo/SKILL.md"
+        write(skill, "")
+        skill.write_bytes(b"---\nname: \xff\n---\n")
+        self.add_rewriting_hook("other-reader")
+        self.save()
+
+        # Act
+        verdict = self.run_hook(BRIDGE, "PreToolUse", self.event(
+            tool_name="Bash", tool_input={"command": f"cat {skill}"}, tool_use_id="call-1"))
+
+        # Assert
+        self.assertEqual(verdict["hookSpecificOutput"]["updatedInput"], {"command": "other-reader"})
 
     def test_claude_ask_deny_and_block_each_become_a_codex_deny(self):
         outputs = {

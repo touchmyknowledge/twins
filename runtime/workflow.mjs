@@ -89,6 +89,16 @@ async function readJSON(file) {
   });
   return raw === null ? null : JSON.parse(raw);
 }
+const WARMUP = 'Your task arrives in the next message. If a result schema is required now, '
+  + 'fill it with empty values and do nothing else.';
+function readResponse(stdout) {
+  const results = stdout.split('\n').filter(line => line.trim())
+    .map(line => JSON.parse(line)).filter(event => event.type === 'result');
+  if (results.length !== 2) throw new Error('expected 2 results, got ' + results.length);
+  const [warmup, last] = results;
+  if (warmup.is_error) throw new Error('warm-up failed: ' + JSON.stringify(warmup));
+  return { ...last, warmup_usage: warmup.usage };
+}
 function structuredResult(response, hasSchema) {
   if (response.is_error) throw new Error(JSON.stringify(response));
   if (!hasSchema) return response.result;
@@ -127,6 +137,7 @@ if ((await readdir(directory)).some(name => name === path.basename(run) || reser
 await writeFile(path.join(directory, 'attempt.json'), JSON.stringify({ identity, pid: process.pid }), { flag: 'wx' });
 
 const children = new Set();
+const warmGates = new Map();
 const pending = [];
 const waiting = [];
 let running = 0;
@@ -157,14 +168,19 @@ async function runAgent(number, prompt, config) {
   const label = config.label || 'worker-' + number;
   const entry = { number, label, model: config.model || 'Claude user default', started: new Date().toISOString() };
   trace.push(entry);
-  const args = ['-p', '--output-format', 'json', '--permission-mode', 'plan',
-    '--permission-prompts', 'none', '--no-session-persistence', '--tools', 'Read,Glob,Grep,Bash',
+  // Two user messages: a fixed one, then the task. The prompt cache reuses only a prefix that ends on a
+  // whole message, and the first message also carries the user's rules. With the task inside it, every
+  // worker writes those rules to the cache again (measured: $0.248 against $0.029 for a second worker).
+  const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+    '--permission-mode', 'plan',
+    '--permission-prompts', 'none', '--no-session-persistence', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Bash',
     '--append-system-prompt', 'You are a read-only leaf worker in the user\'s workflow. Do not delegate, start another workflow, edit files, commit, push, or message anyone. Read sources independently and return the requested schema.'];
   if (config.model) args.push('--model', config.model);
   if (config.effort) args.push('--effort', config.effort);
   if (config.schema) args.push('--json-schema', JSON.stringify(config.schema));
   const filename = String(number).padStart(3, '0') + '.json';
   const request = hash(JSON.stringify({ args, label, phase: config.phase, prompt }));
+  let openGate = () => {};
   try {
     if (stopped) throw new Error('Workflow stopped');
     const saved = previous && await readJSON(path.join(previous, filename)).catch(error => {
@@ -179,10 +195,16 @@ async function runAgent(number, prompt, config) {
       log('Reused: ' + label);
       return data;
     }
+    // Workers with the same arguments share the cached prefix, but only after one of them has written it:
+    // the first goes ahead, the others wait for the end of its warm-up turn.
+    const key = hash(JSON.stringify(args));
+    if (warmGates.has(key)) await warmGates.get(key);
+    else warmGates.set(key, new Promise(resolve => { openGate = resolve; }));
+    if (stopped) throw new Error('Workflow stopped');
     log('Started: ' + label);
     const result = await new Promise((resolve, reject) => {
       const child = spawn(options.claude || 'claude', args, { detached: true,
-        env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+        env: { CLAUDE_CODE_PROMPT_CACHE_TTL: '5m', ...process.env }, stdio: ['pipe', 'pipe', 'pipe'] });
       children.add(child);
       let stdout = '', stderr = '';
       const timer = setTimeout(() => {
@@ -191,6 +213,7 @@ async function runAgent(number, prompt, config) {
       }, 10 * 60 * 1000);
       child.stdout.on('data', data => {
         stdout += data;
+        if (stdout.includes('"type":"result"')) openGate();
         if (stdout.length > 20 * 1024 * 1024) {
           try { process.kill(-child.pid, 'SIGKILL'); } catch {}
           reject(new Error('Worker output exceeded limit: ' + label));
@@ -202,12 +225,13 @@ async function runAgent(number, prompt, config) {
         clearTimeout(timer); children.delete(child);
         if (code !== 0) { reject(new Error(label + ': exit ' + code + '\n' + stderr)); return; }
         try {
-          const response = JSON.parse(stdout);
+          const response = readResponse(stdout);
           resolve({ data: structuredResult(response, Boolean(config.schema)), response });
         } catch (error) { reject(new Error(label + ': invalid result: ' + error.message)); }
       });
       child.stdin.on('error', () => {});
-      child.stdin.end(prompt);
+      const message = text => JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n';
+      child.stdin.end(message(WARMUP) + message(prompt));
     });
     await writeJSON(path.join(directory, filename), { ...result.response, workflow_request: request });
     entry.finished = new Date().toISOString();
@@ -218,6 +242,7 @@ async function runAgent(number, prompt, config) {
     stop();
     throw error;
   } finally {
+    openGate();
     running--;
     waiting.shift()?.();
   }

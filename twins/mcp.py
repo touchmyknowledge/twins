@@ -77,10 +77,14 @@ def get_limit_value(field, value):
     return str(value).lower() if isinstance(value, bool) else toml_value(field, value)
 
 
+def get_tag(name):
+    return TAG + json.dumps(name) + "\n"
+
+
 def toml_table(name, entry):
     """Render one managed table and prove that it parses back to `entry`."""
     key = toml_key(name)
-    lines = [TAG + json.dumps(name), f"[mcp_servers.{key}]"]
+    lines = [get_tag(name).rstrip("\n"), f"[mcp_servers.{key}]"]
     lines += [f"{field} = {toml_value(field, entry[field])}" for field in ("command", "args", "url") if field in entry]
     lines += [f"{field} = {get_limit_value(field, entry[field])}" for field in LIMIT_KEYS if field in entry]
     env = entry.get("env") or {}
@@ -228,10 +232,10 @@ def create_config_with_limits(text, name, limits):
 def create_config_with_server(text, name, table):
     """Write the managed server `name` anew in its place; of its old text only tool approvals and comments stay."""
     server = ("mcp_servers", name)
-    env_path = (*server, "env")
     new = {path: "".join(items) for path, items in find_regions(table)}
     regions = find_regions(text if text.endswith("\n") else text + "\n")
-    has_env = any(path == env_path for path, _ in regions)
+    present = {path for path, _ in regions}
+    added = "".join(tables for path, tables in new.items() if path != server and path not in present)
     kept = []
     for path, items in regions:
         if path[:2] != server or path[2:3] == ("tools",):
@@ -239,8 +243,7 @@ def create_config_with_server(text, name, table):
         elif path == server:
             body = [item for item in items[1:] if is_comment_or_blank(item) or is_tool_setting(item)]
             settings, comments = split_trailing_comments(body)
-            env = "" if has_env else new.get(env_path, "")
-            kept += [new[server], *settings, env, *comments]
+            kept += [new[server], *settings, added, *comments]
         else:
             kept += [new.get(path, ""), *filter(is_comment_or_blank, items)]
     return "".join(kept)

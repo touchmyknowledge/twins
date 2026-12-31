@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import tomllib
@@ -110,13 +109,10 @@ def handlers(home, cwd, event_name, payload, problems):
 
 def get_hook_name(command):
     """The script of a hook; the command itself can hold a secret and does not go into a message."""
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return "inline hook"
-    for word in words:
-        if "=" not in word and "://" not in word and re.search(r"\.(py|sh|js|cjs|mjs|ts|rb)$", word):
-            return Path(word).name
+    for word in re.split(r"[\s'\"`;&|()<>]+", command):
+        name = word.rpartition("/")[2]
+        if "=" not in word and "://" not in word and re.fullmatch(r"[A-Za-z0-9_.-]+\.(py|sh|js|cjs|mjs|ts|rb)", name):
+            return name
     return "inline hook"
 
 

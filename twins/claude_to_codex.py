@@ -3,10 +3,10 @@
 import re
 import tomllib
 
-from twins import access, mcp
+from twins import mcp
+from twins.codex_servers import CodexServers
 from twins.hooks import with_bridge
 from twins.plan import FALLBACK, MARKER, RUNTIME, Plan, codex_home, load_runtime_shared, read_json
-from twins.unmerge import get_server_digest
 from twins.skills import codex_adapter, command_adapter, get_policy_path, is_adapter, is_own_policy, plan_codex_adapter, plan_exclude
 
 PATH_TOOLS = ("Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "WebFetch")
@@ -66,13 +66,13 @@ def plan_config(
     elif "CLAUDE.md" not in fallback:
         plan.conflict(path, "project_doc_fallback_filenames is set; add \"CLAUDE.md\" by hand")
     noted = len(plan.notes)
-    text = plan_servers(
+    servers = CodexServers(
         plan,
-        home,
         settings,
         config,
         text,
     )
+    text = servers.get_text(home)
     tomllib.loads(text)
     changed = text != original
     if changed and not plan.write(path, text):
@@ -82,151 +82,6 @@ def plan_config(
         plan.mark_private(path)
     if not changed and (MARKER in text or mcp.TAG in text):
         plan.in_place.add(path)
-
-
-def find_common(server):
-    return mcp.without_empty_env({key: value for key, value in server.items() if key in mcp.COMMON})
-
-
-def keep_earlier(plan, text, settings, name, existing, managed):
-    """Leave the entry of an earlier run when the server cannot be converted, but with the limits of today."""
-    if name not in managed:
-        return text
-    plan.note(f"MCP server {name}: the entry of an earlier run is kept; it can be out of date.")
-    current = existing[name]
-    limits = access.get_limits_to_write(settings, name, current)
-    if has_limits(current, limits):
-        return text
-    return mcp.create_config_with_limits(text, name, limits)
-
-
-def has_limits(server, limits):
-    return all(server.get(key) == value for key, value in limits.items())
-
-
-def find_allowed_servers(plan, settings, servers):
-    """The servers Claude itself lets the user reach, and the reasons for the others."""
-    allowed, refused = {}, {}
-    for name, server in servers.items():
-        reason = access.find_refusal(
-            settings,
-            name,
-            server,
-        ) if isinstance(server, dict) else None
-        if reason is None:
-            allowed[name] = server
-            continue
-        refused[name] = reason
-        plan.skip(f"MCP server {name}", f"{reason}; not migrated")
-    return allowed, refused
-
-
-def note_projects(plan, projects, name):
-    folders = access.find_projects_without(projects, name)
-    if folders:
-        plan.note(f"MCP server {name} is disabled in Claude for {', '.join(folders)}; Codex starts it there too. "
-                  f"To stop it, set `enabled = false` for it in the `.codex/config.toml` of the project.")
-
-
-def plan_servers(
-    plan,
-    home,
-    settings,
-    config,
-    text,
-):
-    state = home / ".claude.json"
-    source = read_json(state, None)
-    existing = config.get("mcp_servers", {})
-    text, managed, orphans = mcp.find_managed(text)
-    for name in orphans:
-        if name in existing and name not in managed:
-            plan.note(f"MCP server {name}: its table does not follow its Twins tag; Twins takes the server as yours.")
-    if source is None:
-        if managed:
-            plan.note(f"No {state}; the MCP servers of an earlier run are kept.")
-        return text
-    servers, refused = find_allowed_servers(
-        plan,
-        settings,
-        source.get("mcpServers", {}),
-    )
-    for name, server in servers.items():
-        entry, unknown = mcp.claude_to_codex(server)
-        for key in unknown:
-            plan.skip(f"MCP server {name}: {key}", "no Codex equivalent")
-        if entry is None:
-            text = keep_earlier(
-                plan,
-                text,
-                settings,
-                name,
-                existing,
-                managed,
-            )
-            continue
-        note_projects(plan, source.get("projects", {}), name)
-        is_users = name in existing and name not in managed
-        get_limits = access.get_limits if is_users else access.get_limits_to_write
-        limits = get_limits(settings, name, existing.get(name, {}))
-        if name in existing:
-            current = find_common(existing[name])
-            extra = access.find_extra_limits(settings, name, existing[name]) if name in managed else []
-            if extra:
-                plan.note(f"MCP server {name}: these limits stay in Codex, no rule of Claude asks for them now: "
-                          f"{', '.join(extra)}.")
-            approved = access.find_approved_tools(settings, name, existing[name])
-            if approved:
-                plan.note(f"MCP server {name}: Claude asks about it, but you approved these tools in Codex: "
-                          f"{', '.join(approved)}.")
-            if current == entry and has_limits(existing[name], limits):
-                plan.in_place.add(f"mcp:{name}")
-                continue
-            if name not in managed:
-                is_same = current == entry
-                plan.conflict(f"MCP server {name}", "Codex already has this server without the limits of Claude; kept"
-                              if is_same else "Codex already has a different server with this name; kept")
-                continue
-            if current == entry:
-                text = mcp.create_config_with_limits(text, name, limits)
-                continue
-        entry = dict(entry, **limits)
-        try:
-            table = mcp.toml_table(name, entry)
-        except ValueError as error:
-            plan.skip(f"MCP server {name}", str(error))
-            text = keep_earlier(
-                plan,
-                text,
-                settings,
-                name,
-                existing,
-                managed,
-            )
-            continue
-        plan.added_servers.setdefault(codex_home(home) / "config.toml", {})[name] = get_server_digest(entry)
-        if name in managed:
-            text = mcp.create_config_with_server(text, name, table)
-            dropped = sorted(set(existing[name]) - mcp.COMMON - {"tools", *access.LIMIT_KEYS})
-            dropped += [f"env.{key}" for key in sorted(set(current.get("env", {})) - set(entry.get("env", {})))]
-            if dropped:
-                plan.note(f"MCP server {name}: written from Claude again; no longer in Codex: {', '.join(dropped)}.")
-        else:
-            text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + table
-    if config.get("approval_policy") == "never" and any(name not in refused for name in servers):
-        plan.note("Codex has approval_policy \"never\": it refuses a tool of an MCP server that it would have to ask about.")
-    for name in refused:
-        if name in existing and name not in managed:
-            plan.conflict(f"MCP server {name}", "Codex has its own server with this name, which Claude does not allow; kept")
-    for name in managed:
-        if name not in servers:
-            text = mcp.without_managed(text, name)
-            reason = refused.get(name, "Claude no longer has it")
-            plan.note(f"MCP server {name}: removed from Codex, because {reason}.")
-    for location, values in source.get("projects", {}).items():
-        if isinstance(values, dict) and values.get("mcpServers"):
-            plan.skip(f"MCP servers of project {location}", "project-scoped servers are not migrated")
-    return text
 
 
 def plan_skills(plan, home, settings, project):

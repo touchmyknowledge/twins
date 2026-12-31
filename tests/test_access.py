@@ -179,7 +179,8 @@ class ClaudeRestrictionTests(AccessTestCase):
                 self.assertEqual("files" in self.get_servers(), is_migrated)
 
     def test_a_malformed_limit_stops_the_run_instead_of_being_ignored(self):
-        for settings in (dict(permissions=dict(deny="mcp__files")), dict(permissions=[]), dict(deniedMcpServers={})):
+        for settings in (dict(permissions=dict(deny="mcp__files")), dict(permissions=[]), dict(deniedMcpServers={}), dict(deniedMcpServers=["files"]),
+                         dict(permissions=dict(ask=[7]))):
             with self.subTest(str(settings)):
                 # Arrange
                 self.write_claude()
@@ -348,7 +349,8 @@ class ClaudeRestrictionTests(AccessTestCase):
             "one tool allowed": (dict(allow=["mcp__files__read"]), ASK),
             "a pattern allowed": (dict(allow=["mcp__files__get_*"]), ASK),
             "the server allowed": (dict(allow=["mcp__files"]), {}),
-            "every server allowed": (dict(allow=["mcp__*"]), {}),
+            "every tool of the server allowed": (dict(allow=["mcp__files__*"]), {}),
+            "a pattern Claude ignores": (dict(allow=["mcp__*", "*", "mcp__fil*"]), ASK),
             "allowed, but one tool asks": (dict(allow=["mcp__files"], ask=["mcp__files__x"]), ASK),
         }
         for label, (permissions, expected) in cases.items():
@@ -619,3 +621,31 @@ class SkillInvocationTests(AccessTestCase):
         # Assert
         self.assertEqual(code, 1)
         self.assertFalse((self.home / ".agents/skills/deploy/SKILL.md").exists())
+
+    def test_a_command_with_the_name_of_a_skill_does_not_lift_its_limit(self):
+        adapter = self.home / ".agents/skills/deploy"
+        for runs in (1, 2):
+            with self.subTest(runs):
+                # Arrange
+                self.write_skill("disable-model-invocation: true\n")
+                write(self.home / ".claude/commands/deploy.md", "Deploy.\n")
+
+                # Act
+                report = self.get_report()
+
+                # Assert
+                self.assertIn(READ_ONLY_POLICY, (adapter / "agents/openai.yaml").read_text())
+                self.assertIn("skills/deploy/SKILL.md", (adapter / "SKILL.md").read_text())
+                self.assertIn(str(adapter / "SKILL.md"), [path for path, _ in report["conflicts"]])
+
+    def test_a_byte_order_mark_does_not_hide_the_limit(self):
+        # Arrange
+        text = "\ufeff---\ndisable-model-invocation: true\n---\nRelease.\n"
+        write(self.home / ".claude/commands/release.md", text)
+
+        # Act
+        self.get_report()
+
+        # Assert
+        policy = self.home / ".agents/skills/release/agents/openai.yaml"
+        self.assertIn(READ_ONLY_POLICY, policy.read_text())

@@ -13,10 +13,11 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from twins.access import PROMPT  # noqa: E402
 from twins.cli import main  # noqa: E402
 
 TWINS = REPO / "bin/twins"
-ASK = dict(default_tools_approval_mode="prompt")
+ASK = dict(default_tools_approval_mode=PROMPT)
 
 
 def write(path, text):

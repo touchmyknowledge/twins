@@ -12,7 +12,7 @@ POLICY_MARK = f"# {MARKER}\n"
 
 def get_frontmatter(text):
     """The lines between the first `---` line and the next one, or None."""
-    match = re.match(r"---[ \t]*\n(.*?)^---[ \t]*$", text, re.S | re.M)
+    match = re.match(r"\ufeff?---[ \t]*\n(.*?)^---[ \t]*$", text, re.S | re.M)
     return match[1] if match else None
 
 
@@ -107,6 +107,8 @@ def is_own_policy(policy):
 def plan_codex_adapter(plan, target, source, build):
     """An adapter for Codex; a skill only the user may start keeps that limit, or is not migrated."""
     policy = get_policy_path(target)
+    if plan.is_planned(target):
+        return plan_adapter(plan, target, source, build)
     try:
         is_explicit = is_explicit_in_claude(source)
     except (OSError, UnicodeDecodeError) as error:

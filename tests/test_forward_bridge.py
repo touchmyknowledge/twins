@@ -4,6 +4,7 @@ from unittest import mock
 
 from helpers import REPO, HomeTestCase, git_init, write
 
+from twins.hooks import CONTEXT_LIMITS
 from twins.plan import load_runtime_shared
 
 BRIDGE = REPO / "runtime/bridge.py"
@@ -320,21 +321,23 @@ class ForwardBridgeTests(HomeTestCase):
 
     def test_session_start_context_stays_within_the_limit_and_lists_the_rest(self):
         # Arrange
+        self.add_hook("SessionStart", "cat >/dev/null; printf 'from the hook '; printf 'h%.0s' $(seq 20000)")
         self.save()
-        rules = [write(self.home / f".claude/rules/r{index}.md", f"rule {index}\n" + "x" * 15000)
-                 for index in range(4)]
+        rules = [write(self.home / f".claude/rules/r{index}.md", f"rule {index}\n" + "ж" * 500)
+                 for index in range(100, 300)]
 
         # Act
         verdict = self.run_hook(BRIDGE, "SessionStart", self.event())
 
         # Assert
         context = verdict["hookSpecificOutput"]["additionalContext"]
-        self.assertLessEqual(len(context), 40000)
+        self.assertLessEqual(len(context.encode()), CONTEXT_LIMITS["SessionStart"] * 4)
+        self.assertIn("from the hook", context)
         self.assertIn("use `apply_patch`", context)
-        self.assertIn("rule 0", context)
+        self.assertIn("rule 199\n", context)
         listed = context.split("Read these Claude rules in full:\n", 1)[1]
-        self.assertIn(str(rules[3].resolve()), listed)
-        self.assertNotIn("rule 3", context)
+        self.assertIn(str(rules[-1].resolve()), listed)
+        self.assertNotIn("rule 299\n", context)
 
 
 class ProjectRootsTests(HomeTestCase):

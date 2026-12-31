@@ -15,6 +15,8 @@ class ManagedServerTests(HomeTestCase):
         super().setUp()
         self.config = self.home / ".codex/config.toml"
         self.state = self.home / ".claude.json"
+        allowed = dict(permissions=dict(allow=["mcp__*"]))
+        write(self.home / ".claude/settings.json", json.dumps(allowed))
 
     def get_report(self, direction="claude-to-codex"):
         code, report = self.twins(

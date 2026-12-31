@@ -2,7 +2,7 @@ import json
 import os
 import tomllib
 
-from helpers import HomeTestCase, build_claude, git_init, skill, snapshot, write
+from helpers import ASK, HomeTestCase, build_claude, git_init, skill, snapshot, write
 
 from twins import mcp
 from twins.hooks import EVENTS
@@ -42,8 +42,8 @@ class ClaudeToCodexTests(HomeTestCase):
         self.assertEqual(config["project_doc_fallback_filenames"], ["CLAUDE.md"])
         self.assertEqual(config["mcp_servers"]["files"], {
             "command": "files-server", "args": ["--root", "/srv/a b"],
-            "env": {"TOKEN_NAME": "say \"hi\"\\now"}})
-        self.assertEqual(config["mcp_servers"]["docs"], {"url": "https://mcp.example.invalid/docs"})
+            "env": {"TOKEN_NAME": "say \"hi\"\\now"}, **ASK})
+        self.assertEqual(config["mcp_servers"]["docs"], {"url": "https://mcp.example.invalid/docs", **ASK})
         skills = self.home / ".agents/skills"
         for name, source in [("review", ".claude/skills/review/SKILL.md"),
                              ("tools-format", "plugin-cache/tools/skills/format/SKILL.md"),
@@ -269,11 +269,11 @@ class ClaudeToCodexTests(HomeTestCase):
                 repaired, clean = self.get_migrated_servers(demo=dict(command="fixed"), other=dict(command="new"))
 
                 # Assert
-                self.assertEqual(servers, dict(demo=good, other=dict(command="new")))
+                self.assertEqual(servers, dict(demo=dict(good, **ASK), other=dict(command="new", **ASK)))
                 self.assertTrue(any("MCP server demo" in note and "kept" in note for note in report["notes"]))
                 self.assertIn("MCP server demo", " ".join(item for item, _ in report["not_migrated"]))
                 self.assertEqual(again["writes"], [])
-                self.assertEqual(repaired["demo"], dict(command="fixed"))
+                self.assertEqual(repaired["demo"], dict(command="fixed", **ASK))
                 self.assertFalse(any("MCP server demo" in note and "kept" in note for note in clean["notes"]))
 
     def test_an_unconvertible_server_without_an_earlier_entry_gets_no_note(self):
@@ -284,7 +284,7 @@ class ClaudeToCodexTests(HomeTestCase):
         servers, report = self.get_migrated_servers(demo=broken, other=dict(command="a"))
 
         # Assert
-        self.assertEqual(servers, dict(other=dict(command="a")))
+        self.assertEqual(servers, dict(other=dict(command="a", **ASK)))
         self.assertFalse(any("MCP server demo" in note for note in report["notes"]))
 
     def test_a_server_removed_from_claude_loses_its_entry(self):
@@ -295,7 +295,7 @@ class ClaudeToCodexTests(HomeTestCase):
         servers, _ = self.get_migrated_servers(other=dict(command="a"))
 
         # Assert
-        self.assertEqual(servers, dict(other=dict(command="a")))
+        self.assertEqual(servers, dict(other=dict(command="a", **ASK)))
 
     def test_a_tag_without_its_table_is_removed_and_not_reported_as_kept(self):
         # Arrange

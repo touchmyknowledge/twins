@@ -60,6 +60,18 @@ def file_events(event):
     return result
 
 
+def get_hook_name(command):
+    """The script of a hook; the command itself can hold a secret and does not go into a message."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return "inline hook"
+    for word in words:
+        if "=" not in word and "://" not in word and re.search(r"\.(py|sh|js|cjs|mjs|ts|rb)$", word):
+            return Path(word).name
+    return "inline hook"
+
+
 def call_hook(name, event, timeout, command, plugin=None):
     env = dict(os.environ, CLAUDE_PROJECT_DIR=event.get("cwd", os.getcwd()))
     if plugin is not None:
@@ -159,8 +171,7 @@ def handlers(home, cwd, event_name, payload, problems):
                 command = handler.get("command", "")
                 if handler.get("type", "command") != "command" or any(part in command for part in SKIP):
                     continue  # A bridge must never call a bridge.
-                match = re.search(r"([A-Za-z0-9_.-]+\.(?:py|sh|js|cjs|mjs|ts|rb))\b", command)
-                yield (match.group(1) if match else "inline hook"), command, handler.get("timeout", 60), plugin
+                yield get_hook_name(command), command, handler.get("timeout", 60), plugin
 
 
 def read_skills(event):

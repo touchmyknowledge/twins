@@ -16,6 +16,7 @@ sys.path.insert(0, str(REPO))
 from twins.cli import main  # noqa: E402
 
 TWINS = REPO / "bin/twins"
+ASK = dict(default_tools_approval_mode="prompt")
 
 
 def write(path, text):

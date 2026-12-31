@@ -116,8 +116,42 @@ class ForwardBridgeTests(HomeTestCase):
                 # Assert
                 self.assertEqual((self.home / "skills.log").read_text(), "read\n")
 
-    def test_a_skill_that_cannot_be_decoded_does_not_lose_the_answer_of_a_hook(self):
+    def test_a_state_file_that_cannot_be_used_does_not_stop_the_hooks(self):
+        for text in ("{ not json", "[]", None):
+            with self.subTest(text=text):
+                # Arrange
+                state = self.home / ".twins/state/s1.json"
+                if text is None:
+                    state.unlink()
+                    state.mkdir()
+                else:
+                    write(state, text)
+                self.settings = {"hooks": {}}
+                self.add_hook("PostToolUse", "cat >/dev/null; echo refused >&2; exit 2")
+                self.save()
+
+                # Act
+                verdict = self.run_hook(BRIDGE, "PostToolUse", self.event(
+                    tool_name="Bash", tool_input={"command": "ls"}, tool_use_id="call-1"))
+
+                # Assert
+                self.assertEqual(verdict, {"decision": "block", "reason": "refused"})
+
+    def test_a_relative_skill_path_is_read_from_the_folder_of_the_command(self):
         # Arrange
+        write(self.work / "SKILL.md", "---\nname: here\ndescription: d\n---\n")
+        self.add_hook("PostToolUse", self.recorder("skill.json"), matcher="^Skill$")
+        self.save()
+
+        # Act
+        self.run_hook(BRIDGE, "PostToolUse", self.event(tool_name="Bash", tool_input={"command": "cat SKILL.md"}))
+
+        # Assert
+        self.assertEqual(self.seen("skill.json")["tool_input"], {"skill": "here"})
+
+    def test_a_skill_that_cannot_be_decoded_loses_neither_the_answer_of_a_hook_nor_a_rule(self):
+        # Arrange
+        rule = write(self.home / ".claude/rules/python.md", "Use types.\n")
         skill = self.home / ".agents/skills/demo/SKILL.md"
         write(skill, "")
         skill.write_bytes(b"---\nname: \xff\n---\n")
@@ -126,7 +160,22 @@ class ForwardBridgeTests(HomeTestCase):
 
         # Act
         verdict = self.run_hook(BRIDGE, "PreToolUse", self.event(
-            tool_name="Bash", tool_input={"command": f"cat {skill}"}, tool_use_id="call-1"))
+            tool_name="Bash", tool_input={"command": f"cat {rule} {skill}"}, tool_use_id="call-1"))
+
+        # Assert
+        self.assertEqual(verdict["hookSpecificOutput"]["updatedInput"], {"command": "other-reader"})
+        self.assertIn(str(rule), (self.home / ".twins/state/s1.json").read_text())
+
+    def test_a_link_to_itself_does_not_lose_the_answer_of_a_hook(self):
+        # Arrange
+        loop = self.work / "loop"
+        loop.symlink_to(loop)
+        self.add_rewriting_hook("other-reader")
+        self.save()
+
+        # Act
+        verdict = self.run_hook(BRIDGE, "PreToolUse", self.event(
+            tool_name="Bash", tool_input={"command": f"cat {loop}"}, tool_use_id="call-1"))
 
         # Assert
         self.assertEqual(verdict["hookSpecificOutput"]["updatedInput"], {"command": "other-reader"})

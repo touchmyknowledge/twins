@@ -18,6 +18,7 @@ from shared import memory_folders, plugin_root, trusted_project
 HERE = Path(__file__).resolve().parent
 SESSION_START_LIMIT = 40000
 NOTED = "noted reads"
+FILE_ERRORS = (OSError, ValueError, RuntimeError)
 BLOCK_EVENTS = {"UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop"}
 
 
@@ -149,9 +150,9 @@ def read_skills(event):
         return []
     skills = []
     for word in words[1:]:
-        path = Path(os.path.expandvars(os.path.expanduser(word)))
+        path = Path(event.get("cwd", os.getcwd())) / os.path.expandvars(os.path.expanduser(word))
         if path.name == "SKILL.md" and path.is_file():
-            match = re.search(r"^name:\s*([^\n]+)", path.read_text(), re.M)
+            match = re.search(r"^name:\s*([^\n]+)", path.read_text(errors="replace"), re.M)
             if match:
                 skills.append(match.group(1).strip().strip('"\''))
     return skills
@@ -218,9 +219,10 @@ def rule_paths(home, cwd, paths=None):
 def read_state(handle):
     handle.seek(0)
     try:
-        return json.load(handle)
+        data = json.load(handle)
     except ValueError:
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def rule_context(home, event):
@@ -277,7 +279,7 @@ def note_reads_before_a_rewrite(home, event):
 
     The command itself stays out of the state file, because it can hold a secret.
     """
-    with contextlib.suppress(OSError, ValueError):
+    with contextlib.suppress(*FILE_ERRORS):
         rules, skills = find_rule_reads(home, event), read_skills(event)
         if (rules or skills) and event.get("tool_use_id"):
             noted = {"rules": rules, "skills": skills}
@@ -286,8 +288,12 @@ def note_reads_before_a_rewrite(home, event):
 
 def take_noted_reads(home, event):
     nothing = {"rules": {}, "skills": []}
-    if not state_file(home, event).exists():
+    state = state_file(home, event)
+    if not state.exists():
         return nothing
+    with state.open() as handle:
+        if event.get("tool_use_id") not in read_state(handle).get(NOTED, {}):
+            return nothing
     return change_state(home, event, lambda data: data.get(NOTED, {}).pop(event.get("tool_use_id"), nothing))
 
 
@@ -344,8 +350,10 @@ def dispatch(home, event_name, event):
                 "permissionDecisionReason": missing + "\nThen repeat the patch. Read the rules with cat."}}
     noted = {"skills": []}
     if event_name == "PostToolUse" and event.get("tool_name") == "Bash":
-        noted = take_noted_reads(home, native)
-        record_rule_reads(home, native, noted["rules"])
+        # The hooks of the user run also when the state file cannot be used.
+        with contextlib.suppress(*FILE_ERRORS):
+            noted = take_noted_reads(home, native)
+            record_rule_reads(home, native, noted["rules"])
     variants = translated_events(event, event_name, noted["skills"]) if event_name in ("PreToolUse", "PostToolUse") else [event]
     problems = []
     jobs = [

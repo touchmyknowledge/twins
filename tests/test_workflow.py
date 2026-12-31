@@ -8,11 +8,39 @@ import unittest
 from helpers import REPO, HomeTestCase, git_init, write
 
 RUNNER = REPO / "runtime/workflow.mjs"
-FAKE_CLAUDE = """#!/bin/sh
-prompt=$(cat)
-echo "$prompt" >> "$HOME/calls.log"
-[ -e "$HOME/fail-$prompt" ] && exit 1
-printf '{"is_error":false,"result":"done %s"}\\n' "$prompt"
+FAKE_CLAUDE = f"#!{sys.executable}" + """
+import json, os, pathlib, sys, time
+home = pathlib.Path(os.environ["HOME"])
+def log(text):
+    with (home / "events.log").open("a") as file:
+        file.write(text + "\\n")
+def hold(stage, task):
+    # A file hold-STAGE-TASK names an event that must come first; without it the stage takes a moment.
+    file, deadline = home / f"hold-{stage}-{task}", time.monotonic() + 5
+    time.sleep(0.3)
+    while file.exists() and file.read_text() not in (home / "events.log").read_text().splitlines():
+        if time.monotonic() > deadline:
+            log("late " + task)
+            return
+        time.sleep(0.02)
+def answer(text, is_error=False):
+    print(json.dumps(dict(type="result", is_error=is_error, result=text, usage=dict(turn=text)), separators=(",", ":")), flush=True)
+warmup, task = [json.loads(line)["message"]["content"] for line in sys.stdin]
+(home / ("argv-" + task)).write_text(json.dumps(sys.argv[1:]))
+(home / ("warmup-" + task)).write_text(warmup)
+log("start " + task)
+with (home / "calls.log").open("a") as file:
+    file.write(task + "\\n")
+if (home / ("fail-" + task)).exists():
+    sys.exit(1)
+hold("warm", task)
+log("warm " + task)
+answer("ready", (home / ("cold-" + task)).exists())
+if (home / ("single-" + task)).exists():
+    sys.exit(0)
+hold("end", task)
+log("end " + task)
+answer("done " + task)
 """
 SCRIPT = """const names = args.split(',');
 const out = await parallel(names.map(name => () => agent(name)));
@@ -47,6 +75,75 @@ class WorkflowTests(HomeTestCase):
 
     def calls(self):
         return (self.home / "calls.log").read_text().split()
+
+    def events(self):
+        return (self.home / "events.log").read_text().splitlines()
+
+    def test_the_task_goes_after_a_first_message_that_is_the_same_for_all(self):
+        # Act
+        result = self.run_workflow("a,b", "out1")
+
+        # Assert
+        self.assertEqual(result.returncode, 0, result.stderr)
+        warmups = [(self.home / f"warmup-{name}").read_text() for name in "ab"]
+        self.assertEqual(warmups[0], warmups[1])
+        self.assertIn("next message", warmups[0])
+        self.assertEqual((self.home / "argv-a").read_text(), (self.home / "argv-b").read_text())
+        self.assertIn("--strict-mcp-config", json.loads((self.home / "argv-a").read_text()))
+        saved = json.loads((self.home / "out1/001.json").read_text())
+        self.assertEqual((saved["result"], saved["warmup_usage"]), ("done a", {"turn": "ready"}))
+
+    def test_equal_workers_wait_for_the_warm_up_of_the_first_and_then_run_together(self):
+        # Arrange: the first ends only after the others have started
+        write(self.home / "hold-end-a", "start c")
+        write(self.home / "hold-end-b", "start c")
+
+        # Act
+        result = self.run_workflow("a,b,c", "out1", parallel="3")
+
+        # Assert
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = self.events()
+        self.assertEqual(events[:2], ["start a", "warm a"])
+        self.assertEqual([event for event in events if event.startswith("late")], [])
+
+    def test_workers_with_other_arguments_do_not_wait(self):
+        # Arrange
+        write(self.script, SCRIPT.replace("agent(name)", "agent(name, { model: 'model-' + name })"))
+        write(self.home / "hold-warm-a", "start b")
+        write(self.home / "hold-warm-b", "start a")
+
+        # Act
+        result = self.run_workflow("a,b", "out1", parallel="2")
+
+        # Assert
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([event for event in self.events() if event.startswith("late")], [])
+
+    def test_waiting_workers_end_when_the_first_fails(self):
+        # Arrange
+        write(self.home / "fail-a", "")
+
+        # Act
+        result = self.run_workflow("a,b,c", "out1", parallel="3")
+
+        # Assert
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.calls(), ["a"])
+        self.assertFalse(self.run_record("out1")["complete"])
+
+    def test_a_failed_warm_up_or_a_missing_answer_fails_the_run(self):
+        for kind, message in (("cold", "warm-up failed"), ("single", "expected 2 results, got 1")):
+            with self.subTest(kind):
+                # Arrange
+                write(self.home / f"{kind}-{kind}", "")
+
+                # Act
+                result = self.run_workflow(kind, f"out-{kind}")
+
+                # Assert
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
 
     def test_a_failed_worker_marks_the_run_incomplete(self):
         # Arrange

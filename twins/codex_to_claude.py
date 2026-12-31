@@ -6,6 +6,7 @@ from twins import mcp
 from twins.claude_to_codex import plan_instructions
 from twins.hooks import foreign_commands, with_bridge
 from twins.plan import MARKER, RUNTIME, Plan, codex_home, is_bridge_command, read_json
+from twins.unmerge import get_server_digest
 from twins.skills import claude_adapter, is_adapter, plan_adapter, plan_exclude
 
 PERMISSION_KEYS = ("approval_policy", "approvals_reviewer", "sandbox_mode", "sandbox_workspace_write",
@@ -96,6 +97,7 @@ def plan_servers(plan, home, config, config_path):
         return
     data = {} if state is None else state
     servers = dict(data.get("mcpServers", {}))
+    added = {}
     for name, server in config.get("mcp_servers", {}).items():
         if name in managed:
             plan.note(f"MCP server {name} came from Claude through Twins; not copied back.")
@@ -116,9 +118,11 @@ def plan_servers(plan, home, config, config_path):
             plan.in_place.add(f"mcp:{name}")
             continue
         servers[name] = entry
+        added[name] = get_server_digest(entry)
     if servers != data.get("mcpServers", {}):
         plan.write_json(path, dict(data, mcpServers=servers))
         plan.mark_private(path)
+        plan.added_servers[path] = added
         plan.note("Claude Code rewrites ~/.claude.json often; a rollback may keep it and report it.")
 
 

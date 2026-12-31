@@ -71,7 +71,10 @@ A skill added later gets an adapter on the next `--apply`.
 - Running both directions creates no loop: a bridge never calls a bridge, and an
   adapter never points at an adapter.
 - `rollback` restores a file only if it still holds exactly what Twins wrote.
-  A file you changed after the apply is kept and listed, and the exit code is 1.
+  In a settings file you changed after the apply (`config.toml`, `hooks.json`, `settings.json`, `.claude.json`)
+  it takes out only what Twins added; the text before that is saved in the backup folder.
+  An MCP server that you changed stays, and the file is listed as kept too.
+  Any other changed file is kept and listed, and the exit code is 1. A bridge stays while a kept file names it.
   The backup is still marked done, so the next `twins rollback` goes to the older apply;
   `twins rollback --backup <dir>` reaches this one again.
 - `--apply` stops, and writes nothing more, when a file changed after the preview step read it.
@@ -101,8 +104,8 @@ Other limits:
 - Codex may ask you to review the new hooks. Twins does not change hook trust.
 - Project hooks of the other tool run only in projects that Codex trusts.
 - A Codex hook that rewrites a command (`updatedInput`) is not applied in Claude.
-- Claude Code rewrites `~/.claude.json` often, so a rollback may keep that file and
-  list it. Remove the migrated `mcpServers` entries by hand in that case.
+- Claude Code rewrites `~/.claude.json` often, so a rollback often meets a changed file:
+  it will  take out only the servers that Twins added and that you did not change.
 - The Claude-to-Codex bridge keeps per-session rule-read state in `~/.twins/state/`.
 
 ## Development
